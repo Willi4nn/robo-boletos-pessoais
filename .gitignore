@@ -1,0 +1,18 @@
+# Segredos
+.env
+.env.*
+
+# Documentos pessoais: nunca versionar
+*.pdf
+*.xml
+*.eml
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# state.json É versionado de propósito (só hashes SHA-256).

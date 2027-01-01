@@ -1,0 +1,424 @@
+"""Todos os dados são fictícios; PDFs, Pix e linhas digitáveis são gerados na hora."""
+
+import html
+import io
+import json
+import re
+from datetime import date
+from email.message import EmailMessage
+
+import pikepdf
+import pytest
+
+import enviar_boletos as eb
+
+SENHA = "senha-ficticia"
+HOJE = date(2026, 3, 1)
+
+
+# ------------------------------------------------------------------- geradores
+
+
+def tlv(tag, valor):
+    return f"{tag}{len(valor):02d}{valor}"
+
+
+def gerar_pix(nome="CEMIG DISTRIBUICAO SA", valor="123.45"):
+    conta = tlv("00", "br.gov.bcb.pix") + tlv("25", "pix.exemplo.com/qr/abc123")
+    corpo = (tlv("00", "01") + tlv("01", "12") + tlv("26", conta) + tlv("52", "0000")
+             + tlv("53", "986") + tlv("54", valor) + tlv("58", "BR") + tlv("59", nome)
+             + tlv("60", "BELO HORIZONTE") + tlv("62", tlv("05", "FICTICIO1")) + "6304")
+    return corpo + eb.crc16(corpo)
+
+
+def gerar_boleto(agencia="4459", conta="037554", banco="341", fator="1399", valor="0000015075"):
+    livre = "109" + "12345678" + "0" + agencia + conta + "000"
+    dac = eb.dac_boleto(banco + "9" + fator + valor + livre)
+    c1, c2, c3 = banco + "9" + livre[:5], livre[5:15], livre[15:]
+    return (f"{c1}{eb.mod10(c1)}{c2}{eb.mod10(c2)}{c3}{eb.mod10(c3)}{dac}{fator}{valor}")
+
+
+def formatar(l):
+    return f"{l[:5]}.{l[5:10]} {l[10:15]}.{l[15:21]} {l[21:26]}.{l[26:32]} {l[32]} {l[33:]}"
+
+
+def gerar_arrecadacao(valor="00000012345"):
+    resto = valor + "9999" + "0" * 25
+    barra = "836" + str(eb.mod10("836" + resto)) + resto
+    blocos = [barra[i:i + 11] for i in range(0, 44, 11)]
+    return " ".join(f"{b}-{eb.mod10(b)}" for b in blocos)
+
+
+def gerar_pdf(*paginas, senha=None):
+    pdf = pikepdf.new()
+    for texto in paginas:
+        pagina = pdf.add_blank_page(page_size=(900, 800))
+        fonte = pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Courier))
+        pagina.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=fonte))
+        linhas = [re.sub(r"([\\()])", r"\\\1", l) for l in texto.split("\n")]
+        ops = "BT /F1 8 Tf 12 TL 20 760 Td " + " ".join(f"({l}) Tj T*" for l in linhas) + " ET"
+        pagina.Contents = pdf.make_stream(ops.encode("latin-1"))
+    saida = io.BytesIO()
+    cripto = pikepdf.Encryption(owner="dono-ficticio", user=senha, R=6) if senha else False
+    pdf.save(saida, encryption=cripto)
+    return saida.getvalue()
+
+
+def gerar_xml(emitente="BESS TECIDOS LTDA"):
+    return (f'<?xml version="1.0"?><nfeProc xmlns="http://www.portalfiscal.inf.br/nfe"><NFe>'
+            f"<infNFe><ide><nNF>4321</nNF></ide><emit><xNome>{emitente}</xNome></emit></infNFe>"
+            f"</NFe></nfeProc>").encode()
+
+
+AR_OK = ("mx.google.com; dkim=pass header.i=@cemig.com.br header.s=s1 header.b=\"aB/c+d\"; "
+         "spf=pass (google.com: domain of x@cemig.com.br designates 192.0.2.1 as permitted "
+         "sender) smtp.mailfrom=x@cemig.com.br; dmarc=pass (p=NONE) header.from=cemig.com.br")
+
+
+def gerar_email(anexos=(), de="Conta <conta@cemig.com.br>", ar=AR_OK, mid="<a@exemplo.com>",
+                assunto="Sua fatura"):
+    m = EmailMessage()
+    if ar:
+        m["Authentication-Results"] = ar
+    m["From"], m["Subject"], m["Message-ID"] = de, assunto, mid
+    m["Date"] = "Sun, 01 Mar 2026 10:00:00 -0300"
+    m.set_content("corpo")
+    for nome, dados in anexos:
+        m.add_attachment(dados, maintype="application", subtype="octet-stream", filename=nome)
+    return eb.email.message_from_bytes(m.as_bytes())
+
+
+@pytest.fixture
+def cfg():
+    return eb.Config("eu@exemplo.com", "x", SENHA, "TOKEN-FICTICIO", "chat", "chat-xml",
+                     frozenset({"eu@exemplo.com"}))
+
+
+class FakeTelegram:
+    def __init__(self, falhar=False):
+        self.docs, self.msgs, self.falhar = [], [], falhar
+
+    def documento(self, chat, nome, dados, legenda):
+        if self.falhar:
+            raise eb.ErroEnvio("sendDocument: HTTP 500")
+        self.docs.append((chat, nome, dados, legenda))
+
+    def mensagem(self, chat, texto):
+        self.msgs.append((chat, texto))
+
+    codigo = eb.Telegram.codigo
+
+
+class FakeCaixa:
+    def __init__(self, *emails):
+        self.emails = {str(i): m for i, m in enumerate(emails, 1)}
+
+    def listar(self):
+        return [(u, eb.hash_id(m["Message-ID"])) for u, m in self.emails.items()]
+
+    def baixar(self, uid):
+        return self.emails[uid]
+
+
+# ------------------------------------------------------------------------- Pix
+
+
+def test_crc16_vetor_padrao():
+    assert eb.crc16("123456789") == "29B1"
+
+
+def test_pix_valido_preserva_espacos():
+    payload = gerar_pix("CEMIG  DISTRIBUICAO SA")  # dois espaços seguidos
+    pix = eb.validar_pix(payload + " texto depois")
+    assert pix.payload == payload
+    assert pix.nome == "CEMIG  DISTRIBUICAO SA"
+
+
+def test_pix_adulterado_ou_sem_nome():
+    bom = gerar_pix()
+    assert eb.validar_pix(bom.replace("123.45", "923.45")) is None
+    assert eb.validar_pix(bom.replace("CEMIG D", "CEMIGD ")) is None
+    assert eb.validar_pix(gerar_pix(nome=" ")) is None
+    assert eb.validar_pix(bom[:40]) is None
+
+
+@pytest.mark.parametrize("no_espaco", [True, False])
+def test_pix_quebrado_em_linhas(no_espaco):
+    payload = gerar_pix()
+    i = payload.index("CEMIG") + 5
+    # A quebra substitui o espaço, ou cai no meio de uma palavra.
+    quebrado = (payload[:i] + "\n" + payload[i + 1:] if no_espaco
+                else payload[:i - 2] + "\n" + payload[i - 2:])
+    achados, invalido = eb.extrair_pix("Pague:\n" + quebrado + "\nObrigado")
+    assert [p.payload for p in achados] == [payload]
+    assert not invalido
+
+
+def test_pix_invalido_e_sinalizado():
+    assert eb.extrair_pix(gerar_pix()[:-4] + "0000")[1] is True
+
+
+# ------------------------------------------------------------- linha digitável
+
+
+def test_dac_conta_bess_calculado_a_mao():
+    assert eb.mod10("445903755") == 4
+
+
+def test_boleto_bess():
+    l = eb.ler_boleto(gerar_boleto(), HOJE)
+    assert (l.valor, l.conta_bess) == ("150.75", True)
+    assert l.vencimento == date(2026, 3, 28)  # 22/02/2025 (fator 1000) + 399 dias
+
+
+@pytest.mark.parametrize("troca", [{"agencia": "4458"}, {"conta": "037555"}, {"banco": "237"}])
+def test_boleto_de_outra_conta(troca):
+    assert eb.ler_boleto(gerar_boleto(**troca), HOJE).conta_bess is False
+
+
+def test_boleto_com_digito_trocado():
+    l = gerar_boleto()
+    for i in range(47):
+        assert eb.ler_boleto(l[:i] + str((int(l[i]) + 1) % 10) + l[i + 1:], HOJE) is None
+
+
+def test_fator_de_vencimento_reiniciado():
+    assert eb.vencimento_do_fator(1000, date(2025, 2, 1)) == date(2025, 2, 22)
+    assert eb.vencimento_do_fator(9999, date(2025, 2, 1)) == date(2025, 2, 21)
+    assert eb.vencimento_do_fator(0, HOJE) is None
+
+
+def test_arrecadacao():
+    linha = gerar_arrecadacao()
+    l, = eb.extrair_arrecadacao(f"Codigo: {linha}\n")
+    assert l.valor == "123.45" and len(l.digitos) == 48
+    for i in range(48):
+        trocado = l.digitos[:i] + str((int(l.digitos[i]) + 1) % 10) + l.digitos[i + 1:]
+        assert eb.ler_arrecadacao(trocado) is None
+
+
+# ---------------------------------------------------------------- autenticação
+
+
+def test_autenticacao_direta():
+    a = eb.avaliar_autenticacao(gerar_email())
+    assert a.confiavel and a.dominio == "cemig.com.br"
+
+
+def test_encaminhamento_automatico_mantem_dkim():
+    ar = ("mx.google.com; dkim=pass header.i=@cemig.com.br; arc=pass (i=1 dkim=pass); "
+          "spf=fail (google.com: nope) smtp.mailfrom=x@cemig.com.br")
+    a = eb.avaliar_autenticacao(gerar_email(ar=ar))
+    assert a.status == "ok" and "encaminhado" in a.texto
+
+
+def test_encaminhado_com_dkim_quebrado_so_arc():
+    ar = ("mx.google.com; dkim=fail header.i=@cemig.com.br; "
+          "arc=pass (i=1 dkim=pass dkdomain=cemig.com.br); spf=pass smtp.mailfrom=r@lista.example")
+    a = eb.avaliar_autenticacao(gerar_email(ar=ar))
+    assert a.status == "arc" and not a.confiavel
+
+
+def test_encaminhado_manualmente_por_voce():
+    ar = "mx.google.com; dkim=pass header.i=@exemplo.com; spf=pass smtp.mailfrom=eu@exemplo.com"
+    a = eb.avaliar_autenticacao(gerar_email(de="eu@exemplo.com", ar=ar), {"eu@exemplo.com"})
+    assert a.status == "encaminhado_por_voce"
+
+
+@pytest.mark.parametrize("ar", [
+    None,
+    "mx.falso.example; dkim=pass header.i=@cemig.com.br",
+    "mx.google.com; dkim=pass header.i=@golpe.example; spf=pass smtp.mailfrom=a@golpe.example",
+    "mx.google.com; spf=fail (x; dkim=pass header.i=@cemig.com.br) smtp.mailfrom=a@golpe.example",
+    'mx.google.com; spf=fail smtp.mailfrom="a; dkim=pass header.i=@cemig.com.br "@golpe.example',
+    "mx.google.com; dkim=pass header.i=@fakecemig.com.br",
+])
+def test_autenticacao_forjada(ar):
+    assert eb.avaliar_autenticacao(gerar_email(ar=ar)).status == "nao_verificado"
+
+
+def test_so_vale_o_primeiro_cabecalho():
+    m = gerar_email(ar="mx.google.com; dkim=none")
+    m["Authentication-Results"] = AR_OK  # entra abaixo do verdadeiro
+    assert not eb.avaliar_autenticacao(m).confiavel
+
+
+# ------------------------------------------------------------------ documentos
+
+
+def test_cemig_encriptada(cfg):
+    pix, linha = gerar_pix(), gerar_arrecadacao()
+    pdf = gerar_pdf(f"CEMIG DISTRIBUICAO\n{linha}\n{pix}", senha=SENHA)
+    with pytest.raises(pikepdf.PasswordError):
+        pikepdf.open(io.BytesIO(pdf))
+    doc, = eb.preparar(gerar_email([("conta.pdf", pdf)]), cfg).docs
+    assert doc.tipo == "cemig"
+    assert doc.codigos == [pix, re.sub(r"\D", "", linha)]
+    with pikepdf.open(io.BytesIO(doc.dados)) as aberto:
+        assert not aberto.is_encrypted
+
+
+def test_senha_errada_vira_falha(cfg):
+    p = eb.preparar(gerar_email([("conta.pdf", gerar_pdf("CEMIG", senha="outra"))]), cfg)
+    assert p.docs == [] and "senha" in p.falhas[0]
+    tg = FakeTelegram()
+    assert eb.enviar(p, cfg, tg) is False
+    assert len(tg.msgs) == 1
+
+
+def test_pix_de_outro_recebedor_nao_e_enviado(cfg):
+    pdf = gerar_pdf("CEMIG DISTRIBUICAO\n" + gerar_pix("FULANO FICTICIO"), senha=SENHA)
+    doc, = eb.preparar(gerar_email([("c.pdf", pdf)]), cfg).docs
+    assert doc.codigos == [] and any("recebedor" in a for a in doc.avisos)
+
+
+def test_cemig_sem_prova_de_origem_nao_envia_codigos(cfg):
+    pdf = gerar_pdf("CEMIG DISTRIBUICAO\n" + gerar_pix())
+    doc, = eb.preparar(gerar_email([("c.pdf", pdf)], ar=None), cfg).docs
+    assert doc.codigos == [] and "Origem não comprovada" in doc.avisos[0]
+
+
+def test_bess_separa_danfe_boleto_e_xml(cfg):
+    boleto = gerar_boleto()
+    junto = gerar_pdf("DANFE\nBESS TECIDOS LTDA", "continuacao dos itens",
+                      "BESS TECIDOS LTDA\nRecibo do Pagador\n" + formatar(boleto))
+    p = eb.preparar(gerar_email([("n.xml", gerar_xml()), ("nota.pdf", junto)],
+                                de="nf@bess.example"), cfg)
+    assert [d.tipo for d in p.docs] == ["boleto", "danfe", "xml"]
+    assert [len(pikepdf.open(io.BytesIO(d.dados)).pages) for d in p.docs[:2]] == [1, 2]
+    assert p.docs[0].codigos == [boleto]
+    tg = FakeTelegram()
+    assert eb.enviar(p, cfg, tg)
+    assert [d[0] for d in tg.docs] == ["chat", "chat", "chat-xml"]
+    assert tg.msgs == [("chat", f"<code>{boleto}</code>")]
+
+
+def test_xml_ignorado_sem_chat_xml(cfg):
+    cfg.chat_xml = None
+    p = eb.preparar(gerar_email([("n.xml", gerar_xml())]), cfg)
+    tg = FakeTelegram()
+    assert eb.enviar(p, cfg, tg)
+    assert tg.docs == [] and tg.msgs == []
+
+
+def test_boleto_de_outra_conta_nao_envia_linha(cfg):
+    pdf = gerar_pdf("BESS TECIDOS\nFicha de Compensacao\n" + formatar(gerar_boleto(conta="999997")))
+    doc, = eb.preparar(gerar_email([("b.pdf", pdf)]), cfg).docs
+    assert doc.codigos == [] and "outra conta" in doc.avisos[0]
+
+
+def test_xml_de_terceiro_ou_com_entidade():
+    assert eb.doc_xml(gerar_xml("OUTRA EMPRESA"), "a.xml") is None
+    assert eb.doc_xml(b'<!DOCTYPE x [<!ENTITY a "b">]><x>&a;</x>', "a.xml") is None
+    assert eb.doc_xml(b"<quebrado", "a.xml") is None
+
+
+# --------------------------------------------------------------------- legenda
+
+
+def test_legenda_corta_antes_do_html():
+    veneno = "<b>&\"😀" * 400
+    legenda = eb.montar_legenda(veneno, [("A & B", veneno, 900), ("C", veneno, 900)], [veneno] * 9)
+    visivel = html.unescape(re.sub(r"</?b>", "", legenda))
+    assert eb.tamanho(visivel) <= 1024
+    assert re.sub(r"</?b>|&(amp|lt|gt);", "", legenda).count("<") == 0
+    assert legenda.count("<b>") == legenda.count("</b>")
+    assert not re.search(r"&(?!(amp|lt|gt);)", legenda)
+
+
+def test_codigo_isolado_preserva_espacos(monkeypatch, cfg):
+    enviados = []
+    tg = eb.Telegram(cfg)
+    monkeypatch.setattr(tg, "_post", lambda metodo, dados, arquivo=None: enviados.append(dados))
+    payload = gerar_pix("CEMIG  A & B")
+    tg.codigo("chat", payload)
+    texto = enviados[0]["text"]
+    assert html.unescape(texto.removeprefix("<code>").removesuffix("</code>")) == payload
+
+
+def test_erro_de_rede_nao_vaza_token(monkeypatch, cfg):
+    def explode(url, **_):
+        raise eb.requests.ConnectionError(url)
+    monkeypatch.setattr(eb.requests, "post", explode)
+    with pytest.raises(eb.ErroEnvio) as e:
+        eb.Telegram(cfg).mensagem("chat", "oi")
+    assert "TOKEN-FICTICIO" not in str(e.value)
+
+
+# ----------------------------------------------------------------------- fluxo
+
+
+def email_cemig(mid, **kw):
+    return gerar_email([("c.pdf", gerar_pdf("CEMIG\n" + gerar_pix(), senha=SENHA))], mid=mid, **kw)
+
+
+def test_novos_deduplica_e_state_so_tem_hashes(tmp_path, cfg):
+    state = tmp_path / "state.json"
+    state.write_text("[]")
+    caixa, tg = FakeCaixa(email_cemig("<1@x>"), email_cemig("<1@x>"), email_cemig("<2@x>")), FakeTelegram()
+    assert eb.executar("novos", cfg, caixa, tg, state) == 0
+    assert eb.executar("novos", cfg, caixa, tg, state) == 0
+    assert len(tg.docs) == 2
+    salvo = json.loads(state.read_text())
+    assert salvo == sorted([eb.hash_id("<1@x>"), eb.hash_id("<2@x>")])
+
+
+def test_falha_no_telegram_nao_marca_como_visto(tmp_path, cfg):
+    state = tmp_path / "state.json"
+    state.write_text("[]")
+    assert eb.executar("novos", cfg, FakeCaixa(email_cemig("<1@x>")), FakeTelegram(True), state) == 1
+    assert json.loads(state.read_text()) == []
+
+
+def test_novos_sem_state_nao_envia_historico(tmp_path, cfg):
+    tg = FakeTelegram()
+    assert eb.executar("novos", cfg, FakeCaixa(email_cemig("<1@x>")), tg, tmp_path / "s.json") == 1
+    assert tg.docs == []
+
+
+def test_seed_marca_sem_enviar(tmp_path, cfg):
+    state, tg = tmp_path / "state.json", FakeTelegram()
+    assert eb.executar("seed", cfg, FakeCaixa(email_cemig("<1@x>")), tg, state) == 0
+    assert json.loads(state.read_text()) == [eb.hash_id("<1@x>")] and tg.docs == []
+
+
+def test_ultimos_reenvia_o_mais_recente_de_cada(tmp_path, cfg):
+    state, tg = tmp_path / "state.json", FakeTelegram()
+    bess = gerar_email([("b.pdf", gerar_pdf("BESS TECIDOS\n" + formatar(gerar_boleto())))], mid="<b@x>")
+    caixa = FakeCaixa(email_cemig("<1@x>", assunto="velha"), bess, email_cemig("<2@x>", assunto="nova"))
+    eb.executar("seed", cfg, caixa, tg, state)
+    assert eb.executar("ultimos", cfg, caixa, tg, state) == 0
+    assert len(tg.docs) == 2
+    assert "nova" in tg.docs[0][3] and not any("velha" in d[3] for d in tg.docs)
+
+
+def test_ultimos_sem_state_nao_cria_parcial(tmp_path, cfg):
+    state = tmp_path / "state.json"
+    eb.executar("ultimos", cfg, FakeCaixa(email_cemig("<1@x>")), FakeTelegram(), state)
+    assert not state.exists()
+
+
+def test_imap_somente_leitura_e_sem_unseen(monkeypatch, cfg):
+    comandos = []
+
+    class FakeIMAP:
+        def __init__(self, *a, **k): pass
+        def login(self, *a): pass
+        def select(self, label, readonly):
+            comandos.append((label, readonly))
+            return "OK", [b"2"]
+        def uid(self, *args):
+            comandos.append(args)
+            if args[0] == "SEARCH":
+                return "OK", [b"7 9"]
+            return "OK", [
+                (b'1 (UID 7 INTERNALDATE "02-Mar-2026 10:00:00 +0000" BODY[] {9}',
+                 b"Message-ID:\r\n <novo@x>\r\n\r\n"), b")",
+                (b"2 (BODY[] {9}", b"Message-ID: <velho@x>\r\n\r\n"),
+                b' UID 9 INTERNALDATE "01-Mar-2026 10:00:00 +0000")']
+
+    monkeypatch.setattr(eb.imaplib, "IMAP4_SSL", FakeIMAP)
+    assert eb.Caixa(cfg).listar() == [("9", eb.hash_id("<velho@x>")), ("7", eb.hash_id("<novo@x>"))]
+    assert comandos[0] == ('"BOLETOS"', True)
+    assert "UNSEEN" not in str(comandos) and "BODY.PEEK" in str(comandos)

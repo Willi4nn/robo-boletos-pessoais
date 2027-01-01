@@ -1,0 +1,63 @@
+name: Enviar boletos
+
+on:
+  schedule:
+    # 11:00 UTC = 08:00 em Brasília, dias 10 e 20
+    - cron: '0 11 10,20 * *'
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: 'novos: envia o que falta | ultimos: reenvia os mais recentes | seed: marca tudo como visto, sem enviar'
+        type: choice
+        required: true
+        default: novos
+        options:
+          - novos
+          - ultimos
+          - seed
+
+permissions:
+  contents: write
+
+concurrency:
+  group: enviar-boletos
+  cancel-in-progress: false
+
+jobs:
+  enviar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Enviar boletos
+        env:
+          MODO: ${{ inputs.modo || 'novos' }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          CEMIG_PDF_PASS: ${{ secrets.CEMIG_PDF_PASS }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_CHAT_XML: ${{ secrets.TELEGRAM_CHAT_XML }}
+          ENCAMINHADORES: ${{ secrets.ENCAMINHADORES }}
+        run: python enviar_boletos.py "$MODO"
+
+      # Roda mesmo se um e-mail falhou, para não reenviar os que deram certo.
+      - name: Salvar state.json
+        if: ${{ !cancelled() }}
+        run: |
+          [ -f state.json ] || exit 0
+          git add state.json
+          git diff --cached --quiet && exit 0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Atualiza state.json'
+          git pull --rebase
+          git push

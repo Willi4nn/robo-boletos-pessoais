@@ -1,0 +1,834 @@
+"""Lê boletos na label BOLETOS do Gmail e envia ao Telegram.
+
+Uso: python enviar_boletos.py [novos|ultimos|seed]
+
+Variáveis de ambiente obrigatórias:
+  GMAIL_USER, GMAIL_APP_PASSWORD, CEMIG_PDF_PASS, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+Opcionais:
+  TELEGRAM_CHAT_XML  chat que recebe os XML de NF-e (sem ela, os XML são ignorados)
+  ENCAMINHADORES     seus outros endereços que encaminham boletos, separados por vírgula
+
+Os logs do Actions nunca recebem assunto, valores, nomes ou códigos de pagamento.
+"""
+
+from __future__ import annotations
+
+import email
+import email.utils
+import hashlib
+import html
+import imaplib
+import io
+import itertools
+import json
+import os
+import re
+import sys
+import time
+import unicodedata
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from email.header import decode_header, make_header
+from pathlib import Path
+
+import pikepdf
+import pypdf
+import requests
+
+LABEL = "BOLETOS"
+STATE = Path(__file__).with_name("state.json")
+MODOS = ("novos", "ultimos", "seed")
+LIMITE_ULTIMOS = 40  # quantos e-mails recentes o modo "ultimos" examina
+
+BESS_NOME = "BESS TECIDOS"
+BESS_BANCO, BESS_AGENCIA, BESS_CONTA = "341", "4459", "037554"  # Itaú 4459 / 03755-4
+CEMIG_DOMINIO = "cemig.com.br"
+
+LIMITE_LEGENDA = 1024
+
+
+class ErroEnvio(Exception):
+    """Falha no Telegram, com mensagem que não contém o token."""
+
+
+# ---------------------------------------------------------------- configuração
+
+
+@dataclass
+class Config:
+    gmail_user: str
+    gmail_pass: str = field(repr=False)
+    cemig_pass: str = field(repr=False)
+    token: str = field(repr=False)
+    chat: str = field(repr=False)
+    chat_xml: str | None = field(default=None, repr=False)
+    encaminhadores: frozenset[str] = frozenset()
+
+    @classmethod
+    def do_ambiente(cls, env=os.environ) -> Config:
+        nomes = ("GMAIL_USER", "GMAIL_APP_PASSWORD", "CEMIG_PDF_PASS",
+                 "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+        faltam = [n for n in nomes if not env.get(n, "").strip()]
+        if faltam:
+            raise SystemExit("Variáveis de ambiente ausentes: " + ", ".join(faltam))
+        usuario, senha, cemig, token, chat = (env[n].strip() for n in nomes)
+        outros = env.get("ENCAMINHADORES", "").split(",")
+        return cls(usuario, senha.replace(" ", ""), cemig, token, chat,
+                   env.get("TELEGRAM_CHAT_XML", "").strip() or None,
+                   frozenset(e.strip().lower() for e in [usuario, *outros] if e.strip()))
+
+
+# ---------------------------------------------------------------------- estado
+
+
+def hash_id(message_id: str) -> str:
+    return hashlib.sha256("".join(message_id.split()).encode()).hexdigest()
+
+
+def carregar_state(caminho: Path) -> set[str] | None:
+    """None quando o arquivo ainda não existe."""
+    if not caminho.exists():
+        return None
+    return set(json.loads(caminho.read_text("utf-8")))
+
+
+def salvar_state(caminho: Path, vistos: set[str]) -> None:
+    tmp = caminho.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sorted(vistos), indent=0) + "\n", "utf-8", newline="\n")
+    tmp.replace(caminho)
+
+
+# ------------------------------------------------------------------------ IMAP
+
+
+class Caixa:
+    """Acesso somente leitura à label; não altera o estado lido/não lido."""
+
+    def __init__(self, cfg: Config):
+        self.imap = imaplib.IMAP4_SSL("imap.gmail.com", timeout=60)
+        self.imap.login(cfg.gmail_user, cfg.gmail_pass)
+        status, _ = self.imap.select(f'"{LABEL}"', readonly=True)
+        if status != "OK":
+            raise SystemExit(f"Label {LABEL} não encontrada (confira 'Mostrar no IMAP' no Gmail).")
+
+    def _uid(self, *args):
+        status, dados = self.imap.uid(*args)
+        if status != "OK":
+            raise RuntimeError("Comando IMAP recusado")
+        return dados
+
+    def listar(self) -> list[tuple[str, str | None]]:
+        """(uid, hash do Message-ID), do mais antigo para o mais recente."""
+        uids = (self._uid("SEARCH", "ALL")[0] or b"").split()
+        achados = []
+        for i in range(0, len(uids), 200):
+            dados = self._uid("FETCH", b",".join(uids[i:i + 200]).decode(),
+                              "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            for n, item in enumerate(dados):
+                if not isinstance(item, tuple):
+                    continue
+                # Atributos podem vir antes ou depois do literal.
+                resto = dados[n + 1] if n + 1 < len(dados) else b""
+                meta = item[0] + b" " + (resto if isinstance(resto, bytes) else b"")
+                uid = re.search(rb"\bUID (\d+)", meta).group(1).decode()
+                quando = imaplib.Internaldate2tuple(meta)
+                mid = str(email.message_from_bytes(item[1]).get("Message-ID") or "").strip()
+                achados.append((time.mktime(quando) if quando else 0, int(uid),
+                                hash_id(mid) if mid else None))
+        return [(str(uid), h) for _, uid, h in sorted(achados, key=lambda a: a[:2])]
+
+    def baixar(self, uid: str) -> email.message.Message:
+        for item in self._uid("FETCH", uid, "(BODY.PEEK[])"):
+            if isinstance(item, tuple):
+                return email.message_from_bytes(item[1])
+        raise RuntimeError("E-mail não retornado pelo IMAP")
+
+    def fechar(self) -> None:
+        try:
+            self.imap.logout()
+        except (OSError, imaplib.IMAP4.error):
+            pass
+
+
+# ---------------------------------------------------------------- autenticação
+
+
+@dataclass
+class Auth:
+    status: str  # "ok", "encaminhado_por_voce", "arc" ou "nao_verificado"
+    dominio: str
+    texto: str
+
+    @property
+    def confiavel(self) -> bool:
+        return self.status in ("ok", "encaminhado_por_voce")
+
+
+def mesmo_dominio(a: str, b: str) -> bool:
+    return bool(a and b) and (a == b or a.endswith("." + b) or b.endswith("." + a))
+
+
+def avaliar_autenticacao(msg, encaminhadores=frozenset()) -> Auth:
+    """Interpreta o Authentication-Results mais recente, escrito pelo próprio Gmail.
+
+    Só o primeiro cabeçalho vale: os de baixo vieram de servidores anteriores ou
+    do remetente e podem ser forjados. No encaminhamento automático o SPF costuma
+    falhar, pois quem entrega é outro servidor, mas o DKIM original sobrevive.
+    """
+    endereco = email.utils.parseaddr(str(msg.get("From", "")))[1].lower()
+    dominio = endereco.rpartition("@")[2]
+    falha = Auth("nao_verificado", dominio, "⚠️ remetente NÃO verificado")
+
+    cabecalhos = msg.get_all("Authentication-Results") or []
+    if not cabecalhos or len(msg.get_all("From") or []) != 1:
+        return falha
+    bruto = " ".join(str(cabecalhos[0]).split())
+    bruto = re.sub(r'header\.b="[A-Za-z0-9+/=]*"', "", bruto)
+    if '"' in bruto:  # texto entre aspas pode esconder resultados falsos
+        return falha
+    anterior = None
+    while anterior != bruto:
+        anterior, bruto = bruto, re.sub(r"\([^()]*\)", " ", bruto)
+    servidor, *resultados = [p.strip().lower() for p in bruto.split(";")]
+    if servidor.split()[:1] != ["mx.google.com"]:
+        return falha
+
+    dkim = spf = dmarc = arc = spf_ruim = False
+    for r in resultados:
+        metodo = re.match(r"(\w+)\s*=\s*(\w+)", r)
+        if not metodo:
+            continue
+        nome, valor = metodo.groups()
+        props = {k: v.rpartition("@")[2]
+                 for k, v in re.findall(r"\b(header\.\w+|smtp\.\w+)=(\S+)", r)}
+        passou = valor == "pass"
+        if nome == "dkim" and passou:
+            dkim |= any(mesmo_dominio(props.get(k, ""), dominio) for k in ("header.i", "header.d"))
+        elif nome == "spf":
+            spf |= passou and mesmo_dominio(props.get("smtp.mailfrom", ""), dominio)
+            spf_ruim |= not passou
+        elif nome == "dmarc" and passou:
+            dmarc |= props.get("header.from") == dominio
+        elif nome == "arc":
+            arc |= passou
+
+    if dkim or spf or dmarc:
+        if endereco in encaminhadores:
+            return Auth("encaminhado_por_voce", dominio, "encaminhado por você (autenticado)")
+        # SPF reprovado ou de outro domínio, com DKIM válido: foi reencaminhado.
+        extra = " (DKIM, encaminhado)" if dkim and spf_ruim else ""
+        return Auth("ok", dominio, f"✅ {cortar(dominio, 60)}{extra}")
+    if arc:
+        return Auth("arc", dominio,
+                    "⚠️ encaminhado: só o ARC é válido, remetente original não confirmado")
+    return falha
+
+
+# ------------------------------------------------------------------------- Pix
+
+
+def crc16(texto: str) -> str:
+    """CRC-16/CCITT-FALSE, usado no campo 63 do BR Code."""
+    crc = 0xFFFF
+    for byte in texto.encode("utf-8"):
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021 if crc & 0x8000 else crc << 1) & 0xFFFF
+    return f"{crc:04X}"
+
+
+def ler_tlv(texto: str, parar_em: str | None = None) -> tuple[dict[str, str], int] | None:
+    """Lê campos EMV (id, tamanho, valor). Devolve (campos, posição final)."""
+    campos: dict[str, str] = {}
+    pos = 0
+    while pos < len(texto):
+        cab = texto[pos:pos + 4]
+        if not re.fullmatch(r"[0-9]{4}", cab):
+            return None
+        tag, tam = cab[:2], int(cab[2:])
+        valor = texto[pos + 4:pos + 4 + tam]
+        if len(valor) != tam or tag in campos:
+            return None
+        campos[tag] = valor
+        pos += 4 + tam
+        if tag == parar_em:
+            return campos, pos
+    return None if parar_em else (campos, pos)
+
+
+@dataclass
+class Pix:
+    payload: str
+    nome: str  # tag 59
+    valor: str | None  # tag 54
+
+
+def validar_pix(texto: str) -> Pix | None:
+    """Valida o Pix no início do texto; ignora o que vier depois do CRC."""
+    lido = ler_tlv(texto, parar_em="63")
+    if not lido:
+        return None
+    campos, fim = lido
+    payload = texto[:fim]
+    if campos.get("00") != "01" or crc16(payload[:-4]) != campos["63"].upper():
+        return None
+    nome = campos.get("59", "")
+    if not nome.strip():
+        return None
+    for tag in range(26, 52):
+        conta = ler_tlv(campos.get(str(tag), ""))
+        if conta and conta[0].get("00", "").lower() == "br.gov.bcb.pix":
+            return Pix(payload, nome, campos.get("54"))
+    return None
+
+
+def extrair_pix(texto: str) -> tuple[list[Pix], bool]:
+    """Acha Pix no texto. O segundo valor indica se havia algum inválido.
+
+    Espaços fazem parte do código e são mantidos. Já uma quebra de linha do PDF
+    pode estar no lugar de um espaço ou no meio de uma palavra: testamos as duas
+    hipóteses e o CRC decide.
+    """
+    achados: list[Pix] = []
+    invalido = False
+    texto = texto.replace("\xa0", " ").replace("\r", "")
+    for m in re.finditer("000201", texto):
+        linhas = texto[m.start():m.start() + 900].split("\n")[:12]
+        validos: dict[str, Pix] = {}
+        for n in range(1, len(linhas) + 1):
+            for juntas in itertools.product(("", " "), repeat=n - 1):
+                tentativa = linhas[0] + "".join(j + l for j, l in zip(juntas, linhas[1:n]))
+                if pix := validar_pix(tentativa):
+                    validos[pix.payload] = pix
+            if validos:
+                break
+        if len(validos) != 1:  # nenhum, ou ambíguo
+            invalido = True
+            continue
+        pix = next(iter(validos.values()))
+        if all(p.payload != pix.payload for p in achados):
+            achados.append(pix)
+    return achados, invalido
+
+
+# ------------------------------------------------------------- linha digitável
+
+
+def mod10(numero: str) -> int:
+    soma = 0
+    for i, d in enumerate(reversed(numero)):
+        p = int(d) * (2 if i % 2 == 0 else 1)
+        soma += p // 10 + p % 10
+    return -soma % 10
+
+
+def _resto11(numero: str) -> int:
+    return sum(int(d) * (2 + i % 8) for i, d in enumerate(reversed(numero))) % 11
+
+
+def dac_boleto(numero: str) -> int:
+    dv = 11 - _resto11(numero)
+    return 1 if dv in (10, 11) else dv
+
+
+def mod11_arrecadacao(numero: str) -> int:
+    dv = 11 - _resto11(numero)
+    return 0 if dv in (10, 11) else dv
+
+
+@dataclass
+class Linha:
+    digitos: str
+    valor: str | None
+    vencimento: date | None = None
+    conta_bess: bool = False
+
+
+def vencimento_do_fator(fator: int, referencia: date) -> date | None:
+    """O fator voltou a 1000 em 22/02/2025; escolhe o ciclo mais próximo da referência."""
+    if fator < 1000:
+        return None
+    base = date(1997, 10, 7) + timedelta(days=fator)
+    return min((base + timedelta(days=9000 * c) for c in range(3)),
+               key=lambda d: abs(d - referencia))
+
+
+def ler_boleto(digitos: str, referencia: date) -> Linha | None:
+    """Linha digitável bancária (47 dígitos), com todos os DACs conferidos."""
+    if not re.fullmatch(r"[0-9]{47}", digitos):
+        return None
+    for ini, fim in ((0, 9), (10, 20), (21, 31)):
+        if mod10(digitos[ini:fim]) != int(digitos[fim]):
+            return None
+    livre = digitos[4:9] + digitos[10:20] + digitos[21:31]
+    if dac_boleto(digitos[:4] + digitos[33:] + livre) != int(digitos[32]):
+        return None
+    centavos = int(digitos[37:])
+    # Campo livre do Itaú: carteira(3) nosso número(8) DAC agência(4) conta(5) DAC 000
+    bess = (digitos[:4] == BESS_BANCO + "9" and livre[12:16] == BESS_AGENCIA
+            and livre[16:22] == BESS_CONTA and livre[22:] == "000")
+    return Linha(digitos, f"{centavos / 100:.2f}" if centavos else None,
+                 vencimento_do_fator(int(digitos[33:37]), referencia), bess)
+
+
+def ler_arrecadacao(digitos: str) -> Linha | None:
+    """Linha de conta de energia (48 dígitos: produto 8, segmento 3)."""
+    if not re.fullmatch(r"83[6-9][0-9]{45}", digitos):
+        return None
+    dv = mod10 if digitos[2] in "67" else mod11_arrecadacao
+    blocos = [digitos[i:i + 12] for i in range(0, 48, 12)]
+    if any(dv(b[:11]) != int(b[11]) for b in blocos):
+        return None
+    barra = "".join(b[:11] for b in blocos)
+    if dv(barra[:3] + barra[4:]) != int(barra[3]):
+        return None
+    centavos = int(barra[4:15])
+    return Linha(digitos, f"{centavos / 100:.2f}" if centavos and digitos[2] in "68" else None)
+
+
+_E = r"[.\s]{0,5}"
+RE_BOLETO = re.compile(
+    rf"(?<!\d)(?=(\d{{5}}{_E}\d{{5}}{_E}\d{{5}}{_E}\d{{6}}{_E}\d{{5}}{_E}\d{{6}}{_E}\d{_E}\d{{14}})(?!\d))",
+    re.ASCII)
+RE_ARRECADACAO = re.compile(
+    r"(?<!\d)(?=(83\d{9}[-.\s]{0,3}\d(?:\s{0,5}\d{11}[-.\s]{0,3}\d){3})(?!\d))", re.ASCII)
+
+
+def _linhas(regex, ler, texto: str) -> list[Linha]:
+    achadas: dict[str, Linha] = {}
+    for m in regex.finditer(texto):
+        digitos = re.sub(r"\D", "", m.group(1))
+        if linha := ler(digitos):
+            achadas.setdefault(digitos, linha)
+    return list(achadas.values())
+
+
+def extrair_boletos(texto: str, referencia: date) -> list[Linha]:
+    return _linhas(RE_BOLETO, lambda d: ler_boleto(d, referencia), texto)
+
+
+def extrair_arrecadacao(texto: str) -> list[Linha]:
+    return _linhas(RE_ARRECADACAO, ler_arrecadacao, texto)
+
+
+# ------------------------------------------------------------------ documentos
+
+
+@dataclass
+class Doc:
+    tipo: str  # cemig, boleto, danfe, outro, xml
+    titulo: str
+    nome: str
+    dados: bytes = field(repr=False)
+    campos: list[tuple[str, str, int]] = field(default_factory=list, repr=False)
+    codigos: list[str] = field(default_factory=list, repr=False)
+    avisos: list[str] = field(default_factory=list)
+
+
+ORDEM = {"cemig": 0, "boleto": 1, "danfe": 2, "outro": 3, "xml": 4}
+
+
+def normalizar(texto: str) -> str:
+    sem_acento = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode()
+    return " ".join(sem_acento.upper().split())
+
+
+def reais(valor: str | None) -> str | None:
+    try:
+        return "R$ " + f"{float(valor):,.2f}".translate(str.maketrans(",.", ".,"))
+    except (TypeError, ValueError):
+        return None
+
+
+def destrancar(dados: bytes, senha: str) -> tuple[bytes, bool]:
+    """Remove a senha do PDF em memória. Devolve (bytes, se a senha foi usada)."""
+    try:
+        with pikepdf.open(io.BytesIO(dados)) as pdf:
+            if not pdf.is_encrypted:
+                return dados, False
+            return _salvar(pdf), False  # só restrições, sem senha de abertura
+    except pikepdf.PasswordError:
+        with pikepdf.open(io.BytesIO(dados), password=senha) as pdf:
+            return _salvar(pdf), True
+
+
+def _salvar(pdf: pikepdf.Pdf) -> bytes:
+    saida = io.BytesIO()
+    pdf.save(saida, encryption=False)
+    return saida.getvalue()
+
+
+def textos_das_paginas(dados: bytes) -> list[str]:
+    return [p.extract_text() or "" for p in pypdf.PdfReader(io.BytesIO(dados)).pages]
+
+
+def recortar(dados: bytes, paginas: list[int]) -> bytes:
+    with pikepdf.open(io.BytesIO(dados)) as origem, pikepdf.new() as novo:
+        for i in paginas:
+            novo.pages.append(origem.pages[i])
+        return _salvar(novo)
+
+
+def tipo_da_pagina(texto: str) -> str | None:
+    n = normalizar(texto)
+    if (RE_BOLETO.search(texto) or "FICHA DE COMPENSACAO" in n
+            or "RECIBO DO PAGADOR" in n or "LINHA DIGITAVEL" in n):
+        return "boleto"
+    if re.search(r"\bDANFE\b", n) or "DOCUMENTO AUXILIAR DA NOTA FISCAL ELETRONICA" in n:
+        return "danfe"
+    return None
+
+
+def _nome_confere(pix: Pix, esperado: str) -> bool:
+    return re.search(rf"\b{esperado}\b", normalizar(pix.nome)) is not None
+
+
+def _pix_conferido(doc: Doc, texto: str, esperado: str) -> list[Pix]:
+    todos, invalido = extrair_pix(texto)
+    bons = [p for p in todos if _nome_confere(p, esperado)]
+    if invalido:
+        doc.avisos.append("Há um Pix inválido no PDF (CRC ou estrutura); não enviado.")
+    if len(bons) < len(todos):
+        doc.avisos.append(f"Há um Pix com recebedor diferente de {esperado}; não enviado.")
+    return bons
+
+
+def doc_cemig(dados: bytes, nome: str, texto: str, usou_senha: bool, auth: Auth) -> Doc:
+    doc = Doc("cemig", "⚡ Conta Cemig", nome, dados)
+    pix = _pix_conferido(doc, texto, "CEMIG")
+    linhas = extrair_arrecadacao(texto)
+    oficial = auth.status == "encaminhado_por_voce" or (
+        auth.status == "ok" and (auth.dominio == CEMIG_DOMINIO
+                                 or auth.dominio.endswith("." + CEMIG_DOMINIO)))
+    valor = next((v for v in [*(p.valor for p in pix), *(l.valor for l in linhas)] if v), None)
+    if reais(valor):
+        doc.campos.append(("Valor", reais(valor), 30))
+    if pix:
+        doc.campos.append(("Recebedor Pix", pix[0].nome, 40))
+    if not oficial and not usou_senha:
+        # Nem o remetente nem a senha do PDF comprovam a origem: pode ser golpe.
+        doc.avisos.append("Origem não comprovada (remetente e PDF sem senha): "
+                          "códigos de pagamento NÃO enviados.")
+        return doc
+    if not oficial:
+        doc.avisos.append(f"Remetente não confirmado como {CEMIG_DOMINIO}; "
+                          "confira o recebedor no app do banco.")
+    doc.codigos = [p.payload for p in pix] + [l.digitos for l in linhas]
+    if not doc.codigos:
+        doc.avisos.append("Nenhum Pix ou linha digitável válido no texto; use o PDF.")
+    return doc
+
+
+def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date) -> Doc:
+    doc = Doc("boleto", "🧾 Boleto Bess Tecidos", nome, dados)
+    linhas = extrair_boletos(texto, referencia)
+    boas = [l for l in linhas if l.conta_bess]
+    if len(boas) < len(linhas) or not linhas:
+        doc.avisos.append("🚨 Linha digitável de outra conta (esperado Itaú 4459 / 03755-4); "
+                          "não enviada. Não pague sem conferir." if linhas else
+                          "Nenhuma linha digitável válida no texto; confira o PDF.")
+    if not boas:
+        doc.titulo = "🧾 Boleto NÃO conferido"
+        return doc
+    doc.campos.append(("Conta", "Itaú 4459 / 03755-4 ✔", 40))
+    for l in boas:
+        quando = f"{l.vencimento:%d/%m/%Y}" if l.vencimento else "sem data"
+        doc.campos.append(("Vencimento", f"{quando}, {reais(l.valor) or 'sem valor'}", 60))
+    doc.codigos = [p.payload for p in _pix_conferido(doc, texto, "BESS")]
+    doc.codigos += [l.digitos for l in boas]
+    return doc
+
+
+def docs_do_pdf(dados: bytes, nome: str, cfg: Config, auth: Auth, referencia: date) -> list[Doc]:
+    dados, usou_senha = destrancar(dados, cfg.cemig_pass)
+    paginas = textos_das_paginas(dados)
+    texto = "\n".join(paginas)
+    n = normalizar(texto)
+    if re.search(r"\bCEMIG\b", n) and BESS_NOME not in n:
+        return [doc_cemig(dados, nome, texto, usou_senha, auth)]
+
+    # Um mesmo PDF pode trazer DANFE e boleto: separa por página. Página sem
+    # marca própria acompanha a anterior (ou a primeira identificada).
+    tipos = [tipo_da_pagina(p) for p in paginas]
+    atual = next((t for t in tipos if t), None)
+    if atual is None:
+        return [Doc("outro", "📄 Documento não identificado", nome, dados,
+                    avisos=["Não reconheci como Cemig nem Bess; nenhum código extraído."])]
+    grupos: dict[str, list[int]] = {}
+    for i, t in enumerate(tipos):
+        atual = t or atual
+        grupos.setdefault(atual, []).append(i)
+
+    docs = []
+    for tipo, indices in grupos.items():
+        parte = dados if len(grupos) == 1 else recortar(dados, indices)
+        nome_parte = nome if len(grupos) == 1 else f"{tipo}-{nome}"
+        texto_parte = "\n".join(paginas[i] for i in indices)
+        if tipo == "boleto":
+            docs.append(doc_boleto(parte, nome_parte, texto_parte, referencia))
+        elif BESS_NOME in normalizar(texto_parte):
+            docs.append(Doc("danfe", "📦 DANFE Bess Tecidos", nome_parte, parte))
+        else:
+            docs.append(Doc("outro", "📄 DANFE de outro emitente", nome_parte, parte))
+    return docs
+
+
+def doc_xml(dados: bytes, nome: str) -> Doc | None:
+    """NF-e emitida pela Bess, ou None se for outro XML."""
+    if b"<!DOCTYPE" in dados or b"<!ENTITY" in dados:
+        return None
+    try:
+        raiz = ET.fromstring(dados)
+    except (ET.ParseError, ValueError, LookupError):
+        return None
+    ns = "{http://www.portalfiscal.inf.br/nfe}"
+    if raiz.tag not in (ns + "nfeProc", ns + "NFe"):
+        return None
+    if BESS_NOME not in normalizar(raiz.findtext(f".//{ns}emit/{ns}xNome") or ""):
+        return None
+    numero = raiz.findtext(f".//{ns}ide/{ns}nNF") or "?"
+    return Doc("xml", "🗂️ XML NF-e Bess Tecidos", nome, dados, campos=[("NF-e", numero, 20)])
+
+
+# ---------------------------------------------------------------------- e-mail
+
+
+def decodificar(valor) -> str:
+    try:
+        texto = str(make_header(decode_header(str(valor or ""))))
+    except (ValueError, LookupError):
+        texto = str(valor or "")
+    return " ".join(texto.split())
+
+
+def nome_seguro(nome: str, extensao: str) -> str:
+    base = re.sub(r"[^\w.-]+", "_", re.split(r"[\\/]", nome)[-1])
+    base = re.sub(rf"{re.escape(extensao)}$", "", base, flags=re.I).strip("._") or "documento"
+    return base[:60] + extensao
+
+
+@dataclass
+class Preparado:
+    assunto: str
+    auth: Auth
+    docs: list[Doc]
+    falhas: list[str]
+
+
+def preparar(msg, cfg: Config, hoje: date | None = None) -> Preparado:
+    auth = avaliar_autenticacao(msg, cfg.encaminhadores)
+    try:
+        referencia = email.utils.parsedate_to_datetime(str(msg["Date"])).date()
+    except (TypeError, ValueError):
+        referencia = hoje or date.today()
+    docs: list[Doc] = []
+    falhas: list[str] = []
+    vistos: set[bytes] = set()
+    for parte in msg.walk():  # walk() também entra em e-mails anexados (.eml)
+        if parte.is_multipart():
+            continue
+        dados = parte.get_payload(decode=True) or b""
+        nome = decodificar(parte.get_filename())
+        resumo = hashlib.sha256(dados).digest()
+        if not dados or resumo in vistos:
+            continue
+        vistos.add(resumo)
+        if b"%PDF-" in dados[:1024]:
+            try:
+                docs += docs_do_pdf(dados, nome_seguro(nome, ".pdf"), cfg, auth, referencia)
+            except pikepdf.PasswordError:
+                falhas.append(f"{cortar(nome, 60)}: a senha não abre o PDF")
+            except Exception as e:  # um PDF corrompido não pode derrubar os demais
+                falhas.append(f"{cortar(nome, 60)}: PDF ilegível ({type(e).__name__})")
+        elif nome.lower().endswith(".pdf"):
+            falhas.append(f"{cortar(nome, 60)}: não é um PDF válido")
+        elif nome.lower().endswith(".xml") or parte.get_content_subtype() == "xml":
+            if doc := doc_xml(dados, nome_seguro(nome, ".xml")):
+                docs.append(doc)
+            elif cfg.chat_xml:
+                falhas.append(f"{cortar(nome, 60)}: XML não é NF-e da Bess Tecidos; não enviado")
+    docs.sort(key=lambda d: ORDEM[d.tipo])
+    return Preparado(decodificar(msg["Subject"]), auth, docs, falhas)
+
+
+# -------------------------------------------------------------------- Telegram
+
+
+def tamanho(texto: str) -> int:
+    """Comprimento em unidades UTF-16, como o Telegram conta."""
+    return len(texto.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def cortar(texto: str, limite: int) -> str:
+    texto = " ".join(texto.split())
+    if tamanho(texto) <= limite:
+        return texto
+    while texto and tamanho(texto) > limite - 1:
+        texto = texto[:-1]
+    return texto.rstrip() + "…" if limite > 0 else ""
+
+
+def montar_legenda(titulo: str, campos: list[tuple[str, str, int]],
+                   avisos: list[str] = ()) -> str:
+    """Legenda HTML com no máximo 1024 caracteres visíveis.
+
+    Cada campo é cortado ANTES do escape e das tags, então o corte nunca parte
+    uma entidade (&amp;) ou tag. Avisos entram antes dos campos para não sumirem.
+    """
+    titulo = cortar(titulo, 100)
+    partes = [f"<b>{html.escape(titulo, quote=False)}</b>"]
+    resta = LIMITE_LEGENDA - tamanho(titulo)
+    for rotulo, valor, limite in [*(("", a, 200) for a in avisos), *campos]:
+        prefixo = f"{rotulo}: " if rotulo else "⚠️ "
+        espaco = resta - tamanho(prefixo) - 1  # 1 = quebra de linha
+        if espaco < 10:
+            break
+        valor = cortar(valor, min(limite, espaco))
+        resta = espaco - tamanho(valor)
+        escapado = html.escape(valor, quote=False)
+        partes.append(f"<b>{rotulo}:</b> {escapado}" if rotulo else prefixo + escapado)
+    return "\n".join(partes)
+
+
+class Telegram:
+    def __init__(self, cfg: Config):
+        self._base = f"https://api.telegram.org/bot{cfg.token}/"
+
+    def _post(self, metodo: str, dados: dict, arquivo=None) -> None:
+        for tentativa in range(4):
+            try:
+                r = requests.post(self._base + metodo, data=dados, timeout=60,
+                                  files={"document": arquivo} if arquivo else None)
+            except requests.RequestException as e:
+                # A mensagem original contém a URL com o token: não propagar.
+                raise ErroEnvio(f"{metodo}: {type(e).__name__}") from None
+            try:
+                corpo = r.json()
+            except ValueError:
+                corpo = {}
+            if r.ok and corpo.get("ok"):
+                return
+            if r.status_code == 429 and tentativa < 3:
+                espera = (corpo.get("parameters") or {}).get("retry_after", 5)
+                time.sleep(min(int(espera), 60) + 1)
+                continue
+            raise ErroEnvio(f"{metodo}: HTTP {r.status_code} {corpo.get('description', '')}")
+
+    def documento(self, chat: str, nome: str, dados: bytes, legenda: str) -> None:
+        self._post("sendDocument", {"chat_id": chat, "caption": legenda, "parse_mode": "HTML"},
+                   (nome, dados))
+
+    def mensagem(self, chat: str, texto_html: str) -> None:
+        self._post("sendMessage", {"chat_id": chat, "text": texto_html, "parse_mode": "HTML"})
+
+    def codigo(self, chat: str, codigo: str) -> None:
+        """Só o código na mensagem: um toque no celular copia tudo."""
+        self.mensagem(chat, f"<code>{html.escape(codigo, quote=False)}</code>")
+
+
+# ----------------------------------------------------------------------- fluxo
+
+
+def enviar(p: Preparado, cfg: Config, tg) -> bool:
+    """Envia os documentos. Devolve True se o e-mail pode ser marcado como visto.
+
+    Erro no chat principal sobe como ErroEnvio: o e-mail fica para a próxima.
+    """
+    origem = [("Remetente", p.auth.texto, 120), ("Assunto", p.assunto or "(sem assunto)", 150)]
+    enviados = 0
+    for doc in p.docs:
+        if doc.tipo == "xml":
+            if cfg.chat_xml:
+                try:
+                    tg.documento(cfg.chat_xml, doc.nome, doc.dados,
+                                 montar_legenda(doc.titulo, doc.campos))
+                except ErroEnvio as e:
+                    p.falhas.append(f"XML não enviado ({e})")
+            continue
+        tg.documento(cfg.chat, doc.nome, doc.dados,
+                     montar_legenda(doc.titulo, doc.campos + origem, doc.avisos))
+        enviados += 1
+        for codigo in doc.codigos:
+            tg.codigo(cfg.chat, codigo)
+    if p.falhas:
+        tg.mensagem(cfg.chat, montar_legenda("🚨 Falha em anexos do e-mail", origem, p.falhas))
+    elif not p.docs:
+        tg.mensagem(cfg.chat, montar_legenda(
+            "✉️ E-mail sem boleto reconhecido", origem, ["Nenhum PDF ou NF-e em anexo."]))
+    return enviados > 0 or not p.falhas
+
+
+def executar(modo: str, cfg: Config, caixa, tg, caminho: Path = STATE) -> int:
+    vistos = carregar_state(caminho)
+    if modo == "novos" and vistos is None:
+        print("state.json não existe. Rode o modo 'seed' uma vez, para não enviar "
+              "todos os boletos antigos.", file=sys.stderr)
+        return 1
+
+    mensagens = caixa.listar()
+    if modo == "seed":
+        hashes = {h for _, h in mensagens if h}
+        salvar_state(caminho, hashes | (vistos or set()))
+        print(f"seed: {len(hashes)} e-mail(s) marcados como vistos.")
+        return 0
+
+    erros = enviados = 0
+    faltam = {"cemig", "boleto"}  # só para o modo "ultimos"
+    fila = mensagens if modo == "novos" else mensagens[::-1][:LIMITE_ULTIMOS]
+    processados: set[str] = set()
+    for uid, h in fila:
+        if modo == "ultimos" and not faltam:
+            break
+        if h is None:
+            print(f"uid {uid}: sem Message-ID, ignorado.", file=sys.stderr)
+            erros += 1
+            continue
+        if h in processados or (modo == "novos" and h in vistos):
+            continue
+        processados.add(h)
+        try:
+            p = preparar(caixa.baixar(uid), cfg)
+            if modo == "ultimos":
+                tipos = faltam & {d.tipo for d in p.docs}
+                if not tipos:
+                    continue
+                faltam -= tipos
+            marcar = enviar(p, cfg, tg)
+        except ErroEnvio as e:
+            print(f"{h[:8]}: {e}", file=sys.stderr)
+            erros += 1
+            continue
+        except Exception as e:  # sem traceback: poderia expor dados do e-mail no log
+            print(f"{h[:8]}: erro inesperado ({type(e).__name__})", file=sys.stderr)
+            erros += 1
+            continue
+        erros += bool(p.falhas)
+        enviados += 1
+        # Sem state.json, "ultimos" não cria um parcial: o próximo "novos" mandaria o histórico.
+        if marcar and vistos is not None:
+            vistos.add(h)
+            salvar_state(caminho, vistos)
+        print(f"{h[:8]}: {', '.join(d.tipo for d in p.docs) or 'sem documentos'}")
+    if modo == "ultimos" and faltam:
+        print("ultimos: não encontrado: " + ", ".join(sorted(faltam)))
+    print(f"{modo}: {enviados} e-mail(s) processados, {erros} com erro.")
+    return 1 if erros else 0
+
+
+def main(argv: list[str]) -> int:
+    modo = argv[0] if argv else "novos"
+    if modo not in MODOS or len(argv) > 1:
+        raise SystemExit(f"Uso: enviar_boletos.py [{'|'.join(MODOS)}]")
+    cfg = Config.do_ambiente()
+    caixa = Caixa(cfg)
+    try:
+        return executar(modo, cfg, caixa, Telegram(cfg))
+    finally:
+        caixa.fechar()
+
+
+if __name__ == "__main__":
+    for fluxo in (sys.stdout, sys.stderr):
+        fluxo.reconfigure(encoding="utf-8")
+    sys.exit(main(sys.argv[1:]))
