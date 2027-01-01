@@ -400,10 +400,11 @@ def test_nomes_da_bess(cfg, nome):
 
 def test_boleto_bess_sem_remetente_comprovado(cfg):
     bom = f"BESS TECIDOS\n{formatar(gerar_boleto())}"
-    for extra, destino in (("", "mae"), ("\n" + gerar_pix("BESS TECIDOS"), "willian"),
-                           ("\n" + formatar(gerar_boleto(conta="999997")), "willian")):
+    for extra in ("", "\n" + gerar_pix("BESS TECIDOS"),
+                  "\n" + formatar(gerar_boleto(conta="999997"))):
         doc, = eb.preparar(email_de("golpe.example", gerar_pdf(bom + extra)), cfg).docs
-        assert (doc.codigos, doc.destino) == ([gerar_boleto()], destino)
+        assert (doc.codigos, doc.destino) == ([gerar_boleto()], "willian")
+        assert any("Origem não comprovada" in a for a in doc.avisos)
     outra = gerar_pdf("BESS TECIDOS\n" + formatar(gerar_boleto(conta="999997")))
     assert eb.preparar(email_de("besstecidos.com.br", outra), cfg).docs[0].destino == "willian"
 

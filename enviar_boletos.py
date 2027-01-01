@@ -620,9 +620,12 @@ def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date, oficial: b
         pix = []
     doc.codigos = [p.payload for p in pix]
     doc.codigos += [l.digitos for l in boas]
-    # A conta conferida basta, desde que nada mais no PDF seja suspeito.
-    if oficial or not doc.avisos:
+    # A linha conferida não garante o resto do PDF: um QR Code em imagem não é lido.
+    if oficial:
         doc.destino = "mae"
+    else:
+        doc.avisos.append("Origem não comprovada como Bess Tecidos. Pague só pela linha "
+                          "digitável enviada aqui, nunca pelo QR Code ou pelas barras do PDF.")
     return doc
 
 
