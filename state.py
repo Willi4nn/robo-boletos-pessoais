@@ -17,16 +17,24 @@ def hash_id(message_id: str) -> str:
 # Únicos campos de um boleto que vão para o arquivo. Nada de Pix, linha digitável,
 # documentos, e-mail ou nomes: o que não estiver aqui é descartado ao salvar.
 CAMPOS_BOLETO = {
-    "id12": "", "hash_msg": "", "fornecedor": "", "rotulo_curto": None,
+    "id12": "",
+    "hash_msg": "",
+    "fornecedor": "",
+    "rotulo_curto": None,
     "referencia": None,  # AAAA-MM
     "vencimento": None,  # AAAA-MM-DD
     "valor_centavos": None,
     "status": "aguardando_envio",  # aguardando_envio | pendente | pago
-    "recebido_em": None, "enviado_em": None, "pago_em": None,
-    "chat_destino": "willian", "chat_id": None, "telegram_message_id": None,
+    "recebido_em": None,
+    "enviado_em": None,
+    "pago_em": None,
+    "chat_destino": "willian",
+    "chat_id": None,
+    "telegram_message_id": None,
     "avisos": (),  # códigos de AVISOS, nunca texto livre
     "anomalia_pct": None,
-    "lembrete_vespera_enviado": False, "lembrete_dia_enviado": False,
+    "lembrete_vespera_enviado": False,
+    "lembrete_dia_enviado": False,
 }
 
 
@@ -61,7 +69,9 @@ class Estado:
             dados = json.loads(caminho.read_text("utf-8"))
         except ValueError:
             # Recomeçar do zero reenviaria tudo: melhor parar.
-            raise SystemExit("state.json corrompido; restaure a versão anterior pelo git.") from None
+            raise SystemExit(
+                "state.json corrompido; restaure a versão anterior pelo git."
+            ) from None
         if not (isinstance(dados, dict) and "versao" in dados):
             # Formato antigo: lista de hashes, ou dict simples com hashes nas chaves ou valores.
             itens = list(dados)
@@ -88,14 +98,19 @@ class Estado:
             limpo["rotulo_curto"] = rotulo_valido(limpo["rotulo_curto"])
             boletos[i] = limpo
         dados = {
-            "versao": 2, "inicializado": self.inicializado,
-            "telegram_update_offset": self.offset, "telegram_offset_em": self.offset_em,
-            "boletos": boletos, "resumos": self.resumos, "emails": self.emails,
+            "versao": 2,
+            "inicializado": self.inicializado,
+            "telegram_update_offset": self.offset,
+            "telegram_offset_em": self.offset_em,
+            "boletos": boletos,
+            "resumos": self.resumos,
+            "emails": self.emails,
             "vistos": sorted(self.vistos),
         }
         tmp = self.caminho.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dados, indent=1, ensure_ascii=False) + "\n", "utf-8",
-                       newline="\n")
+        tmp.write_text(
+            json.dumps(dados, indent=1, ensure_ascii=False) + "\n", "utf-8", newline="\n"
+        )
         tmp.replace(self.caminho)
 
     def do_email(self, h: str) -> list[dict]:
@@ -104,8 +119,12 @@ class Estado:
 
 def chave_repetida(b: dict) -> tuple | None:
     """Identifica a mesma conta mensal recebida em dois e-mails (ex.: 2º aviso)."""
-    if (b["fornecedor"] in MENSAIS and b["vencimento"] and b["valor_centavos"]
-            and not origem_suspeita(b["avisos"])):
+    if (
+        b["fornecedor"] in MENSAIS
+        and b["vencimento"]
+        and b["valor_centavos"]
+        and not origem_suspeita(b["avisos"])
+    ):
         return b["fornecedor"], b["vencimento"], b["valor_centavos"]
     return None
 
@@ -125,11 +144,18 @@ def calcular_anomalia(b: dict, estado: Estado, percentual: int) -> int | None:
     if b["fornecedor"] not in MENSAIS or not b["valor_centavos"]:
         return None
     anteriores = sorted(
-        (o for o in unicos(estado.boletos.values())
-         if o["fornecedor"] == b["fornecedor"] and o["valor_centavos"] and o["id12"] != b["id12"]
-         and not origem_suspeita(o["avisos"]) and o["recebido_em"] <= b["recebido_em"]
-         and (chave_repetida(b) is None or chave_repetida(o) != chave_repetida(b))),
-        key=lambda o: o["recebido_em"])[-6:]
+        (
+            o
+            for o in unicos(estado.boletos.values())
+            if o["fornecedor"] == b["fornecedor"]
+            and o["valor_centavos"]
+            and o["id12"] != b["id12"]
+            and not origem_suspeita(o["avisos"])
+            and o["recebido_em"] <= b["recebido_em"]
+            and (chave_repetida(b) is None or chave_repetida(o) != chave_repetida(b))
+        ),
+        key=lambda o: o["recebido_em"],
+    )[-6:]
     if len(anteriores) < 2:
         return None
     media = sum(o["valor_centavos"] for o in anteriores) / len(anteriores)
@@ -151,11 +177,17 @@ def registrar(p: Preparado, h: str, estado: Estado, cfg: Config) -> list[tuple[d
         b = estado.boletos.setdefault(id12, dict(CAMPOS_BOLETO))
         dia, mes, ano = (doc.vencimento or "//").split("/")
         b.update(
-            id12=id12, hash_msg=h, fornecedor=f, rotulo_curto=rotulo_valido(doc.rotulo),
+            id12=id12,
+            hash_msg=h,
+            fornecedor=f,
+            rotulo_curto=rotulo_valido(doc.rotulo),
             referencia=f"{doc.referencia[3:]}-{doc.referencia[:2]}" if doc.referencia else None,
             vencimento=f"{ano}-{mes}-{dia}" if doc.vencimento else None,
-            valor_centavos=doc.valor, recebido_em=p.data.isoformat(),
-            avisos=list(dict.fromkeys(doc.alertas)), chat_destino=doc.destino)
+            valor_centavos=doc.valor,
+            recebido_em=p.data.isoformat(),
+            avisos=list(dict.fromkeys(doc.alertas)),
+            chat_destino=doc.destino,
+        )
         b["anomalia_pct"] = calcular_anomalia(b, estado, cfg.anomalia)
         pares.append((b, doc))
     return pares

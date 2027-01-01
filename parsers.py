@@ -41,8 +41,9 @@ class Concessionaria:
 
 CONCESSIONARIAS = (
     Concessionaria("cemig", "⚡ Conta Cemig", "CEMIG", CEMIG_DOMINIO, ("CEMIG",), "3", "mae"),
-    Concessionaria("copasa", "💧 Conta Copasa", "COPASA", "copasa.com.br",
-                   ("COPASA", "SPPM"), "2", "willian"),
+    Concessionaria(
+        "copasa", "💧 Conta Copasa", "COPASA", "copasa.com.br", ("COPASA", "SPPM"), "2", "willian"
+    ),
     Concessionaria("algar", "📞 Conta Algar", "ALGAR", "algar.com.br", ("ALGAR",), "4", "mae"),
 )
 
@@ -85,14 +86,18 @@ class Config:
 
     @classmethod
     def do_ambiente(cls, env=os.environ) -> Config:
-        nomes = ("GMAIL_USER", "GMAIL_APP_PASSWORD", "CEMIG_PDF_PASS",
-                 "TELEGRAM_BOT_TOKEN")
+        nomes = ("GMAIL_USER", "GMAIL_APP_PASSWORD", "CEMIG_PDF_PASS", "TELEGRAM_BOT_TOKEN")
         faltam = [n for n in nomes if not env.get(n, "").strip()]
         reserva = env.get("TELEGRAM_CHAT_ID", "").strip()
-        willian, mae = (env.get(n, "").strip() or reserva
-                        for n in ("TELEGRAM_CHAT_WILLIAN", "TELEGRAM_CHAT_MAE"))
-        faltam += [f"{n} (ou TELEGRAM_CHAT_ID)" for n, v in
-                   (("TELEGRAM_CHAT_WILLIAN", willian), ("TELEGRAM_CHAT_MAE", mae)) if not v]
+        willian, mae = (
+            env.get(n, "").strip() or reserva
+            for n in ("TELEGRAM_CHAT_WILLIAN", "TELEGRAM_CHAT_MAE")
+        )
+        faltam += [
+            f"{n} (ou TELEGRAM_CHAT_ID)"
+            for n, v in (("TELEGRAM_CHAT_WILLIAN", willian), ("TELEGRAM_CHAT_MAE", mae))
+            if not v
+        ]
         if faltam:
             raise SystemExit("Variáveis de ambiente ausentes: " + ", ".join(faltam))
         usuario, senha, cemig, token = (env[n].strip() for n in nomes)
@@ -108,17 +113,30 @@ class Config:
                 print(f"{nome} inválida; usando {padrao}.", file=sys.stderr)
             return padrao
 
-        dias = sorted({int(d) for d in lista("DIAS_RESUMO")
-                       if d.isascii() and d.isdigit() and 1 <= int(d) <= 31})
-        return cls(usuario, senha.replace(" ", ""), cemig, token, willian, mae,
-                   env.get("TELEGRAM_CHAT_XML", "").strip() or None,
-                   lista("ENCAMINHADORES") | {usuario.lower()},
-                   lista("DOMINIOS_CEMIG") or frozenset({CEMIG_DOMINIO}),
-                   lista("DOMINIOS_BESS") or frozenset({BESS_DOMINIO}),
-                   inteiro("DIA_ENVIO_MENSAIS", 17, 1, 31), tuple(dias) or (17, 20),
-                   inteiro("ANTECEDENCIA_MINIMA_DIAS", 2, 0, 31),
-                   inteiro("PERCENTUAL_ANOMALIA", 25, 1, 1000),
-                   lista("TELEGRAM_ALLOWED_USER_IDS"))
+        dias = sorted(
+            {
+                int(d)
+                for d in lista("DIAS_RESUMO")
+                if d.isascii() and d.isdigit() and 1 <= int(d) <= 31
+            }
+        )
+        return cls(
+            usuario,
+            senha.replace(" ", ""),
+            cemig,
+            token,
+            willian,
+            mae,
+            env.get("TELEGRAM_CHAT_XML", "").strip() or None,
+            lista("ENCAMINHADORES") | {usuario.lower()},
+            lista("DOMINIOS_CEMIG") or frozenset({CEMIG_DOMINIO}),
+            lista("DOMINIOS_BESS") or frozenset({BESS_DOMINIO}),
+            inteiro("DIA_ENVIO_MENSAIS", 17, 1, 31),
+            tuple(dias) or (17, 20),
+            inteiro("ANTECEDENCIA_MINIMA_DIAS", 2, 0, 31),
+            inteiro("PERCENTUAL_ANOMALIA", 25, 1, 1000),
+            lista("TELEGRAM_ALLOWED_USER_IDS"),
+        )
 
 
 def tamanho(texto: str) -> int:
@@ -150,8 +168,10 @@ class Auth:
 
     def comprova(self, dominios) -> bool:
         """Autenticado E de um domínio esperado, ou encaminhado por você."""
-        return self.status == "encaminhado_por_voce" or (self.status == "ok" and any(
-            self.dominio == d or self.dominio.endswith("." + d) for d in dominios))
+        return self.status == "encaminhado_por_voce" or (
+            self.status == "ok"
+            and any(self.dominio == d or self.dominio.endswith("." + d) for d in dominios)
+        )
 
 
 def mesmo_dominio(a: str, b: str) -> bool:
@@ -189,8 +209,9 @@ def avaliar_autenticacao(msg, encaminhadores=frozenset()) -> Auth:
         if not metodo:
             continue
         nome, valor = metodo.groups()
-        props = {k: v.rpartition("@")[2]
-                 for k, v in re.findall(r"\b(header\.\w+|smtp\.\w+)=(\S+)", r)}
+        props = {
+            k: v.rpartition("@")[2] for k, v in re.findall(r"\b(header\.\w+|smtp\.\w+)=(\S+)", r)
+        }
         passou = valor == "pass"
         if nome == "dkim" and passou:
             dkim |= any(mesmo_dominio(props.get(k, ""), dominio) for k in ("header.i", "header.d"))
@@ -209,8 +230,9 @@ def avaliar_autenticacao(msg, encaminhadores=frozenset()) -> Auth:
         extra = " (DKIM, encaminhado)" if dkim and spf_ruim else ""
         return Auth("ok", dominio, f"✅ {cortar(dominio, 60)}{extra}")
     if arc:
-        return Auth("arc", dominio,
-                    "⚠️ encaminhado: só o ARC é válido, remetente original não confirmado")
+        return Auth(
+            "arc", dominio, "⚠️ encaminhado: só o ARC é válido, remetente original não confirmado"
+        )
     return falha
 
 
@@ -232,11 +254,11 @@ def ler_tlv(texto: str, parar_em: str | None = None) -> tuple[dict[str, str], in
     campos: dict[str, str] = {}
     pos = 0
     while pos < len(texto):
-        cab = texto[pos:pos + 4]
+        cab = texto[pos : pos + 4]
         if not re.fullmatch(r"[0-9]{4}", cab):
             return None
         tag, tam = cab[:2], int(cab[2:])
-        valor = texto[pos + 4:pos + 4 + tam]
+        valor = texto[pos + 4 : pos + 4 + tam]
         if len(valor) != tam or tag in campos:
             return None
         campos[tag] = valor
@@ -284,7 +306,7 @@ def extrair_pix(texto: str) -> tuple[list[Pix], bool]:
     tentativas = 0
     texto = texto.replace("\xa0", " ").replace("\r", "")
     for m in re.finditer("000201", texto):
-        linhas = texto[m.start():m.start() + 900].split("\n")[:12]
+        linhas = texto[m.start() : m.start() + 900].split("\n")[:12]
         validos: dict[str, Pix] = {}
         for n in range(1, len(linhas) + 1):
             for juntas in itertools.product(("", " "), repeat=n - 1):
@@ -343,8 +365,9 @@ def vencimento_do_fator(fator: int, referencia: date) -> date | None:
     if fator < 1000:
         return None
     base = date(1997, 10, 7) + timedelta(days=fator)
-    return min((base + timedelta(days=9000 * c) for c in range(3)),
-               key=lambda d: abs(d - referencia))
+    return min(
+        (base + timedelta(days=9000 * c) for c in range(3)), key=lambda d: abs(d - referencia)
+    )
 
 
 def ler_boleto(digitos: str, referencia: date) -> Linha | None:
@@ -359,10 +382,18 @@ def ler_boleto(digitos: str, referencia: date) -> Linha | None:
         return None
     centavos = int(digitos[37:])
     # Campo livre do Itaú: carteira(3) nosso número(8) DAC agência(4) conta(5) DAC 000
-    bess = (digitos[:4] == BESS_BANCO + "9" and livre[12:16] == BESS_AGENCIA
-            and livre[16:22] == BESS_CONTA and livre[22:] == "000")
-    return Linha(digitos, f"{centavos / 100:.2f}" if centavos else None,
-                 vencimento_do_fator(int(digitos[33:37]), referencia), bess)
+    bess = (
+        digitos[:4] == BESS_BANCO + "9"
+        and livre[12:16] == BESS_AGENCIA
+        and livre[16:22] == BESS_CONTA
+        and livre[22:] == "000"
+    )
+    return Linha(
+        digitos,
+        f"{centavos / 100:.2f}" if centavos else None,
+        vencimento_do_fator(int(digitos[33:37]), referencia),
+        bess,
+    )
 
 
 def ler_arrecadacao(digitos: str, segmento: str) -> Linha | None:
@@ -370,7 +401,7 @@ def ler_arrecadacao(digitos: str, segmento: str) -> Linha | None:
     if not re.fullmatch(rf"8{segmento}[6-9][0-9]{{45}}", digitos):
         return None
     dv = mod10 if digitos[2] in "67" else mod11_arrecadacao
-    blocos = [digitos[i:i + 12] for i in range(0, 48, 12)]
+    blocos = [digitos[i : i + 12] for i in range(0, 48, 12)]
     if any(dv(b[:11]) != int(b[11]) for b in blocos):
         return None
     barra = "".join(b[:11] for b in blocos)
@@ -383,9 +414,11 @@ def ler_arrecadacao(digitos: str, segmento: str) -> Linha | None:
 _E = r"[.\s]{0,5}"
 RE_BOLETO = re.compile(
     rf"(?<!\d)(?=(\d{{5}}{_E}\d{{5}}{_E}\d{{5}}{_E}\d{{6}}{_E}\d{{5}}{_E}\d{{6}}{_E}\d{_E}\d{{14}})(?!\d))",
-    re.ASCII)
+    re.ASCII,
+)
 RE_ARRECADACAO = re.compile(
-    r"(?<!\d)(?=(8\d{10}[-.\s]{0,3}\d(?:\s{0,5}\d{11}[-.\s]{0,3}\d){3})(?!\d))", re.ASCII)
+    r"(?<!\d)(?=(8\d{10}[-.\s]{0,3}\d(?:\s{0,5}\d{11}[-.\s]{0,3}\d){3})(?!\d))", re.ASCII
+)
 
 
 def _linhas(regex, ler, texto: str) -> list[Linha]:
@@ -423,7 +456,6 @@ class Doc:
     rotulo: str | None = None  # número da NF
     destino: str = "willian"  # só vai para "mae" o que é dela E teve a origem comprovada
 
-
     @property
     def fornecedor(self) -> str | None:
         return "bess" if self.tipo == "boleto" else self.tipo if self.tipo in MENSAIS else None
@@ -439,16 +471,16 @@ AVISOS = {
     "pix_recebedor": "Há um Pix com recebedor diferente de {recebedores}; não enviado.",
     "pix_ambiguo": "Vários boletos na mesma página: Pix não enviado, use a linha digitável.",
     "pix_origem": "Pix não enviado: remetente não confirmado como Bess. "
-                  "Use a linha digitável, que foi conferida.",
+    "Use a linha digitável, que foi conferida.",
     "origem": "Origem não comprovada como {nome}: códigos de pagamento NÃO enviados. "
-              "Pode ser golpe; confira antes de pagar.",
+    "Pode ser golpe; confira antes de pagar.",
     "origem_bess": "Origem não comprovada como Bess Tecidos. Pague só pela linha digitável "
-                   "enviada aqui, nunca pelo QR Code ou pelas barras do PDF.",
+    "enviada aqui, nunca pelo QR Code ou pelas barras do PDF.",
     "origem_danfe": "Origem não comprovada como Bess Tecidos.",
     "sem_codigo": "Nenhum Pix ou linha digitável válido no texto; use o PDF.",
     "sem_linha": "Nenhuma linha digitável válida no texto; confira o PDF.",
     "outra_conta": "🚨 Linha digitável de outra conta (esperado Itaú 4459 / 03755-4); "
-                   "não enviada. Não pague sem conferir.",
+    "não enviada. Não pague sem conferir.",
     "emissor": "Não reconheci o emissor; nenhum código extraído.",
     "dados_email": "Parte dos dados veio do corpo do e-mail, não do PDF.",
 }
@@ -456,8 +488,10 @@ AVISOS = {
 
 def texto_aviso(codigo: str, fornecedor: str | None) -> str:
     c = next((c for c in CONCESSIONARIAS if c.tipo == fornecedor), None)
-    return AVISOS[codigo].format(nome=c.nome.title() if c else "Bess Tecidos",
-                                 recebedores=" ou ".join(c.recebedores) if c else "BESS")
+    return AVISOS[codigo].format(
+        nome=c.nome.title() if c else "Bess Tecidos",
+        recebedores=" ou ".join(c.recebedores) if c else "BESS",
+    )
 
 
 def origem_suspeita(alertas) -> bool:
@@ -473,26 +507,43 @@ def normalizar(texto: str) -> str:
     return " ".join(sem_acento.upper().split())
 
 
-_MESES = ("JAN(?:EIRO)?", "FEV(?:EREIRO)?", "MAR(?:CO)?", "ABR(?:IL)?", "MAIO?", "JUN(?:HO)?",
-          "JUL(?:HO)?", "AGO(?:STO)?", "SET(?:EMBRO)?", "OUT(?:UBRO)?", "NOV(?:EMBRO)?",
-          "DEZ(?:EMBRO)?")
+_MESES = (
+    "JAN(?:EIRO)?",
+    "FEV(?:EREIRO)?",
+    "MAR(?:CO)?",
+    "ABR(?:IL)?",
+    "MAIO?",
+    "JUN(?:HO)?",
+    "JUL(?:HO)?",
+    "AGO(?:STO)?",
+    "SET(?:EMBRO)?",
+    "OUT(?:UBRO)?",
+    "NOV(?:EMBRO)?",
+    "DEZ(?:EMBRO)?",
+)
 _NOME_MES = "|".join(_MESES)
 RE_DATA = re.compile(
     rf"(?<![\d/.-])(\d{{1,2}})(?:([/.-])(\d{{1,2}})\2(20\d\d)|/(\d{{1,2}})/(\d\d)"
-    rf"|O? DE ({_NOME_MES}) DE (20\d\d))(?![\d/])", re.ASCII)
+    rf"|O? DE ({_NOME_MES}) DE (20\d\d))(?![\d/])",
+    re.ASCII,
+)
 RE_MES_ANO = re.compile(
     rf"(?<![\d/.-])(?<!\d DE )(?:(0?[1-9]|1[0-2]) ?/ ?(20\d\d)"
-    rf"|\b({_NOME_MES})(?: ?[/-] ?(20\d\d|\d\d)| (?:DE )?(20\d\d)))(?![\d/])", re.ASCII)
+    rf"|\b({_NOME_MES})(?: ?[/-] ?(20\d\d|\d\d)| (?:DE )?(20\d\d)))(?![\d/])",
+    re.ASCII,
+)
 
 RE_VENCIMENTO = re.compile(r"\b(?:VENCIMENTO|VENCTO|VENC|VENCE (?:EM|DIA))\b")
 RE_VALIDADE = re.compile(r"\b(?:DATA DE VALIDADE|VALID[AO] ATE|PAG(?:AR|UE|AVEL) ATE)\b")
 RE_REFERENCIA = re.compile(r"\b(?:REFERENCIA|REFERENTE|REF|MES ?/ ?ANO|COMPETENCIA)\b")
 # Rótulos de outras datas, que podem dividir a linha com o vencimento.
 RE_OUTRAS_DATAS = re.compile(
-    r"\b(?:EMISSAO|LEITURA|APRESENTACAO|CORTE|PROCESSAMENTO|DATA D[EO] (?:PAGAMENTO|DOCUMENTO))\b")
+    r"\b(?:EMISSAO|LEITURA|APRESENTACAO|CORTE|PROCESSAMENTO|DATA D[EO] (?:PAGAMENTO|DOCUMENTO))\b"
+)
 RE_NADA = re.compile(r"(?!)")
 RE_FRASE_VENCIMENTO = re.compile(
-    r"\b(?:APOS|ATE|ANTES|DEPOIS|PARTIR) (?:[OA] |D[OAE] )?(?:DATA D[EO] )?VENCIMENTO\b")
+    r"\b(?:APOS|ATE|ANTES|DEPOIS|PARTIR) (?:[OA] |D[OAE] )?(?:DATA D[EO] )?VENCIMENTO\b"
+)
 RE_CONTA_ANTIGA = re.compile(r"\b(?:ANTERIOR(?:ES)?|EM ABERTO|EM ATRASO|VENCID[AO]S?)\b")
 
 
@@ -505,8 +556,11 @@ def _datas(linha: str) -> list[tuple[int, str]]:
     for m in RE_DATA.finditer(linha):
         dia, _, mes, ano, mes_curto, ano_curto, nome, ano_extenso = m.groups()
         try:
-            d = date(int(ano or ano_extenso or "20" + ano_curto),
-                     _numero_mes(nome) if nome else int(mes or mes_curto), int(dia))
+            d = date(
+                int(ano or ano_extenso or "20" + ano_curto),
+                _numero_mes(nome) if nome else int(mes or mes_curto),
+                int(dia),
+            )
         except ValueError:
             continue
         achadas.append((m.start(), f"{d:%d/%m/%Y}"))
@@ -524,19 +578,22 @@ def _meses_ano(linha: str) -> list[tuple[int, str]]:
 
 
 RE_ROTULO_VALOR = re.compile(
-    r"\b(?:(?:VALOR|TOTAL)(?: TOTAL)? (?:A PAGAR|D[OAE] (?:DOCUMENTO|CONTA|FATURA|BOLETO))|VALOR TOTAL)\b")
+    r"\b(?:(?:VALOR|TOTAL)(?: TOTAL)? (?:A PAGAR|D[OAE] (?:DOCUMENTO|CONTA|FATURA|BOLETO))|VALOR TOTAL)\b"
+)
 RE_VALOR = re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d{3})+|\d{1,7}),(\d\d)(?![\d,%])", re.ASCII)
 
 
 def _valores(linha: str) -> list[tuple[int, int]]:
-    return [(m.start(), int(m.group(1).replace(".", "") + m.group(2)))
-            for m in RE_VALOR.finditer(linha)]
+    return [
+        (m.start(), int(m.group(1).replace(".", "") + m.group(2))) for m in RE_VALOR.finditer(linha)
+    ]
 
 
 def extrair_valor(texto: str) -> int | None:
     """Valor em centavos, só quando rotulado como total a pagar."""
-    linhas = [n for l in texto.splitlines()
-              if (n := normalizar(l)) and not RE_CONTA_ANTIGA.search(n)]
+    linhas = [
+        n for l in texto.splitlines() if (n := normalizar(l)) and not RE_CONTA_ANTIGA.search(n)
+    ]
     return _valor_rotulado(linhas, RE_ROTULO_VALOR, _valores, RE_NADA) or None
 
 
@@ -561,7 +618,7 @@ def _valor_rotulado(linhas: list[str], rotulo, ler, outros) -> str | None:
     achados = set()
     for i, linha in enumerate(linhas):
         for m in rotulo.finditer(linha):
-            resto = linha[m.end():]
+            resto = linha[m.end() :]
             if valores := ler(resto):
                 pos, valor = valores[0]
                 if pos <= 60 and not outros.search(resto[:pos]):
@@ -569,9 +626,9 @@ def _valor_rotulado(linhas: list[str], rotulo, ler, outros) -> str | None:
                 continue
             if ler(linha) or (i and outros.search(linhas[i - 1]) and not ler(linhas[i - 1])):
                 continue
-            posicao = len(outros.findall(linha[:m.start()]))
+            posicao = len(outros.findall(linha[: m.start()]))
             total = len(outros.findall(linha)) + 1
-            for abaixo in linhas[i + 1:i + 5]:
+            for abaixo in linhas[i + 1 : i + 5]:
                 if valores := ler(abaixo):
                     if len(valores) == total and _so_valores(abaixo):
                         achados.add(valores[posicao][1])
@@ -582,8 +639,11 @@ def _valor_rotulado(linhas: list[str], rotulo, ler, outros) -> str | None:
 
 
 def extrair_vencimento(texto: str) -> str | None:
-    linhas = [RE_FRASE_VENCIMENTO.sub("", n) for l in texto.splitlines()
-              if (n := normalizar(l)) and not RE_CONTA_ANTIGA.search(n)]
+    linhas = [
+        RE_FRASE_VENCIMENTO.sub("", n)
+        for l in texto.splitlines()
+        if (n := normalizar(l)) and not RE_CONTA_ANTIGA.search(n)
+    ]
     if any(_datas(l) for l in linhas) and any(RE_VENCIMENTO.search(l) for l in linhas):
         return _valor_rotulado(linhas, RE_VENCIMENTO, _datas, RE_OUTRAS_DATAS)
     return _valor_rotulado(linhas, RE_VALIDADE, _datas, RE_OUTRAS_DATAS)
@@ -591,8 +651,9 @@ def extrair_vencimento(texto: str) -> str | None:
 
 def extrair_referencia(texto: str) -> str | None:
     """Mês de referência (MM/AAAA), só quando o texto o declara."""
-    linhas = [n for l in texto.splitlines()
-              if (n := normalizar(l)) and not RE_CONTA_ANTIGA.search(n)]
+    linhas = [
+        n for l in texto.splitlines() if (n := normalizar(l)) and not RE_CONTA_ANTIGA.search(n)
+    ]
     return _valor_rotulado(linhas, RE_REFERENCIA, _meses_ano, RE_NADA)
 
 
@@ -630,8 +691,12 @@ def recortar(dados: bytes, paginas: list[int]) -> bytes:
 
 def tipo_da_pagina(texto: str) -> str | None:
     n = normalizar(texto)
-    if (RE_BOLETO.search(texto) or "FICHA DE COMPENSACAO" in n
-            or "RECIBO DO PAGADOR" in n or "LINHA DIGITAVEL" in n):
+    if (
+        RE_BOLETO.search(texto)
+        or "FICHA DE COMPENSACAO" in n
+        or "RECIBO DO PAGADOR" in n
+        or "LINHA DIGITAVEL" in n
+    ):
         return "boleto"
     if re.search(r"\bDANFE\b", n) or "DOCUMENTO AUXILIAR DA NOTA FISCAL ELETRONICA" in n:
         return "danfe"
@@ -658,14 +723,22 @@ def identificar_concessionaria(texto: str, auth: Auth, cfg: Config) -> Concessio
     citadas = [(n, c) for n, c in citadas if n]
     if not citadas:
         return None
-    return max(citadas, key=lambda x: (
-        auth.status == "ok" and auth.comprova(cfg.dominios(x[1])), x[0]))[1]
+    return max(
+        citadas, key=lambda x: (auth.status == "ok" and auth.comprova(cfg.dominios(x[1])), x[0])
+    )[1]
 
 
-def doc_concessionaria(c: Concessionaria, dados: bytes, nome: str, texto: str,
-                       oficial: bool) -> Doc:
-    doc = Doc(c.tipo, c.titulo, nome, dados, referencia=extrair_referencia(texto),
-              vencimento=extrair_vencimento(texto))
+def doc_concessionaria(
+    c: Concessionaria, dados: bytes, nome: str, texto: str, oficial: bool
+) -> Doc:
+    doc = Doc(
+        c.tipo,
+        c.titulo,
+        nome,
+        dados,
+        referencia=extrair_referencia(texto),
+        vencimento=extrair_vencimento(texto),
+    )
     pix = _pix_conferido(doc, texto, c.recebedores)
     linhas = extrair_arrecadacao(texto, c.segmento)
     doc.valor = next((v for x in [*pix, *linhas] if (v := centavos(x.valor))), None)
@@ -682,17 +755,35 @@ def doc_concessionaria(c: Concessionaria, dados: bytes, nome: str, texto: str,
     return doc
 
 
-def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date, oficial: bool,
-               eh_bess: bool, so: str | None = None) -> Doc:
+def doc_boleto(
+    dados: bytes,
+    nome: str,
+    texto: str,
+    referencia: date,
+    oficial: bool,
+    eh_bess: bool,
+    so: str | None = None,
+) -> Doc:
     """Boleto com uma linha digitável; "so" escolhe qual, se a página tiver várias."""
     linhas = extrair_boletos(texto, referencia)
     boas = [l for l in linhas if l.conta_bess]
     if not boas and (linhas or not eh_bess):
-        return Doc("outro", "🧾 Boleto NÃO conferido", nome, dados,
-                   alertas=["outra_conta" if linhas else "sem_linha"])
-    doc = Doc("boleto", "🧾 Boleto Bess Tecidos", nome, dados,
-              referencia=extrair_referencia(texto), vencimento=extrair_vencimento(texto),
-              valor=extrair_valor(texto))
+        return Doc(
+            "outro",
+            "🧾 Boleto NÃO conferido",
+            nome,
+            dados,
+            alertas=["outra_conta" if linhas else "sem_linha"],
+        )
+    doc = Doc(
+        "boleto",
+        "🧾 Boleto Bess Tecidos",
+        nome,
+        dados,
+        referencia=extrair_referencia(texto),
+        vencimento=extrair_vencimento(texto),
+        valor=extrair_valor(texto),
+    )
     if len(boas) < len(linhas):
         doc.alertas.append("outra_conta")
     if not boas:
@@ -722,8 +813,9 @@ def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date, oficial: b
     return doc
 
 
-def docs_boleto(dados: bytes, nome: str, textos: list[str], referencia: date, oficial: bool,
-                eh_bess: bool) -> list[Doc]:
+def docs_boleto(
+    dados: bytes, nome: str, textos: list[str], referencia: date, oficial: bool, eh_bess: bool
+) -> list[Doc]:
     """Um documento por boleto, para cada parcela ter vencimento, botão e status próprios."""
     paginas: dict[str, list[int]] = {}
     sem_linha: list[int] = []
@@ -742,9 +834,18 @@ def docs_boleto(dados: bytes, nome: str, textos: list[str], referencia: date, of
         return [doc_boleto(dados, nome, "\n".join(textos), referencia, oficial, eh_bess)]
     primeira = next(iter(paginas))
     paginas[primeira] = sem_linha + paginas[primeira]
-    return [doc_boleto(recortar(dados, ps), f"{n}-{nome}", "\n".join(textos[i] for i in ps),
-                       referencia, oficial, eh_bess, so=d)
-            for n, (d, ps) in enumerate(paginas.items(), 1)]
+    return [
+        doc_boleto(
+            recortar(dados, ps),
+            f"{n}-{nome}",
+            "\n".join(textos[i] for i in ps),
+            referencia,
+            oficial,
+            eh_bess,
+            so=d,
+        )
+        for n, (d, ps) in enumerate(paginas.items(), 1)
+    ]
 
 
 def docs_do_pdf(dados: bytes, nome: str, cfg: Config, auth: Auth, referencia: date) -> list[Doc]:
@@ -761,8 +862,7 @@ def docs_do_pdf(dados: bytes, nome: str, cfg: Config, auth: Auth, referencia: da
     tipos = [tipo_da_pagina(p) for p in paginas]
     atual = next((t for t in tipos if t), None)
     if atual is None:
-        return [Doc("outro", "📄 Documento não identificado", nome, dados,
-                    alertas=["emissor"])]
+        return [Doc("outro", "📄 Documento não identificado", nome, dados, alertas=["emissor"])]
     grupos: dict[str, list[int]] = {}
     for i, t in enumerate(tipos):
         atual = t or atual
@@ -775,11 +875,18 @@ def docs_do_pdf(dados: bytes, nome: str, cfg: Config, auth: Auth, referencia: da
         nome_parte = nome if len(grupos) == 1 else f"{tipo}-{nome}"
         texto_parte = "\n".join(paginas[i] for i in indices)
         if tipo == "boleto":
-            docs += docs_boleto(parte, nome_parte, [paginas[i] for i in indices], referencia,
-                                oficial, BESS_NOME.search(n) is not None)
+            docs += docs_boleto(
+                parte,
+                nome_parte,
+                [paginas[i] for i in indices],
+                referencia,
+                oficial,
+                BESS_NOME.search(n) is not None,
+            )
         elif BESS_NOME.search(normalizar(texto_parte)):
-            danfe = Doc("danfe", "📦 DANFE Bess Tecidos", nome_parte, parte,
-                        rotulo=numero_nf(texto_parte))
+            danfe = Doc(
+                "danfe", "📦 DANFE Bess Tecidos", nome_parte, parte, rotulo=numero_nf(texto_parte)
+            )
             if oficial:
                 danfe.destino = "mae"
             else:
@@ -792,8 +899,10 @@ def docs_do_pdf(dados: bytes, nome: str, cfg: Config, auth: Auth, referencia: da
 
 def numero_nf(texto: str) -> str | None:
     """Número da NF no DANFE (formato 000.004.321), se houver um só."""
-    numeros = {m.replace(".", "").lstrip("0")
-               for m in re.findall(r"(?<![\d.])\d{3}\.\d{3}\.\d{3}(?![\d.,-])", texto, re.ASCII)}
+    numeros = {
+        m.replace(".", "").lstrip("0")
+        for m in re.findall(r"(?<![\d.])\d{3}\.\d{3}\.\d{3}(?![\d.,-])", texto, re.ASCII)
+    }
     return (numeros.pop() or None) if len(numeros) == 1 else None
 
 
@@ -811,8 +920,9 @@ def doc_xml(dados: bytes, nome: str) -> Doc | None:
     if not BESS_NOME.search(normalizar(raiz.findtext(f".//{ns}emit/{ns}xNome") or "")):
         return None
     numero = raiz.findtext(f".//{ns}ide/{ns}nNF") or "?"
-    return Doc("xml", "🗂️ XML NF-e Bess Tecidos", nome, dados, campos=[("NF-e", numero, 20)],
-               rotulo=numero)
+    return Doc(
+        "xml", "🗂️ XML NF-e Bess Tecidos", nome, dados, campos=[("NF-e", numero, 20)], rotulo=numero
+    )
 
 
 # ---------------------------------------------------------------------- e-mail
@@ -828,7 +938,9 @@ def decodificar(valor) -> str:
 
 def nome_seguro(nome: str, extensao: str) -> str:
     base = re.sub(r"[^\w.-]+", "_", re.split(r"[\\/]", nome)[-1])
-    base = re.sub(rf"{re.escape(extensao)}$", "", base, flags=re.IGNORECASE).strip("._") or "documento"
+    base = (
+        re.sub(rf"{re.escape(extensao)}$", "", base, flags=re.IGNORECASE).strip("._") or "documento"
+    )
     return base[:60] + extensao
 
 

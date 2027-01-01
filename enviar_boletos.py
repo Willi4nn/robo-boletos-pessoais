@@ -79,7 +79,9 @@ class Caixa:
         self.imap.login(cfg.gmail_user, cfg.gmail_pass)
         status, _ = self.imap.select(f'"{LABEL}"', readonly=True)
         if status != "OK":
-            raise RuntimeError(f"Label {LABEL} não encontrada (confira 'Mostrar no IMAP' no Gmail).")
+            raise RuntimeError(
+                f"Label {LABEL} não encontrada (confira 'Mostrar no IMAP' no Gmail)."
+            )
 
     def _uid(self, *args):
         status, dados = self.imap.uid(*args)
@@ -94,8 +96,11 @@ class Caixa:
         uids = (self._uid("SEARCH", "ALL")[0] or b"").split()
         achados = []
         for i in range(0, len(uids), 200):
-            dados = self._uid("FETCH", b",".join(uids[i:i + 200]).decode(),
-                              "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            dados = self._uid(
+                "FETCH",
+                b",".join(uids[i : i + 200]).decode(),
+                "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
+            )
             for n, item in enumerate(dados):
                 if not isinstance(item, tuple):
                     continue
@@ -105,8 +110,9 @@ class Caixa:
                 uid = re.search(rb"\bUID (\d+)", meta).group(1).decode()
                 quando = imaplib.Internaldate2tuple(meta)
                 mid = str(email.message_from_bytes(item[1]).get("Message-ID") or "").strip()
-                achados.append((time.mktime(quando) if quando else 0, int(uid),
-                                hash_id(mid) if mid else None))
+                achados.append(
+                    (time.mktime(quando) if quando else 0, int(uid), hash_id(mid) if mid else None)
+                )
         return [(str(uid), h) for _, uid, h in sorted(achados, key=lambda a: a[:2])]
 
     def baixar(self, uid: str) -> email.message.Message:
@@ -134,8 +140,10 @@ def pode_enviar(b: dict, agora: datetime, cfg: Config) -> bool:
     ultimo = calendar.monthrange(hoje.year, hoje.month)[1]
     if hoje.day >= min(cfg.dia_envio, ultimo):
         return True
-    return bool(b["vencimento"]) and (
-        date.fromisoformat(b["vencimento"]) - hoje).days <= cfg.antecedencia
+    return (
+        bool(b["vencimento"])
+        and (date.fromisoformat(b["vencimento"]) - hoje).days <= cfg.antecedencia
+    )
 
 
 def enviar_boleto(b: dict, doc: Doc, estado: Estado, cfg: Config, tg, agora: datetime) -> None:
@@ -144,8 +152,14 @@ def enviar_boleto(b: dict, doc: Doc, estado: Estado, cfg: Config, tg, agora: dat
     if b["status"] != "pago":
         novo["status"] = "pendente"
         chave = chave_repetida(b)
-        irmao = next((o for o in estado.boletos.values() if chave and o["status"] == "pago"
-                      and chave_repetida(o) == chave), None)
+        irmao = next(
+            (
+                o
+                for o in estado.boletos.values()
+                if chave and o["status"] == "pago" and chave_repetida(o) == chave
+            ),
+            None,
+        )
         if irmao:  # 2º aviso de uma conta já paga
             novo.update(status="pago", pago_em=irmao["pago_em"])
     chat = cfg.chat(b["chat_destino"])
@@ -153,8 +167,12 @@ def enviar_boleto(b: dict, doc: Doc, estado: Estado, cfg: Config, tg, agora: dat
     if novo["status"] != "pago":  # não convida a pagar duas vezes
         for codigo in doc.codigos:
             tg.codigo(chat, codigo)
-    b.update(novo, enviado_em=agora.isoformat(timespec="minutes"), chat_id=str(chat),
-             telegram_message_id=mensagem)
+    b.update(
+        novo,
+        enviado_em=agora.isoformat(timespec="minutes"),
+        chat_id=str(chat),
+        telegram_message_id=mensagem,
+    )
     estado.mudou = True
     estado.salvar()
 
@@ -169,12 +187,17 @@ def enviar_extras(p: Preparado, cfg: Config, tg) -> None:
         if doc.fornecedor:
             continue
         if doc.tipo != "xml":
-            tg.documento(cfg.chat(doc.destino), doc.nome, doc.dados,
-                         montar_legenda(doc.titulo, doc.campos + origem, doc.avisos))
+            tg.documento(
+                cfg.chat(doc.destino),
+                doc.nome,
+                doc.dados,
+                montar_legenda(doc.titulo, doc.campos + origem, doc.avisos),
+            )
         elif cfg.chat_xml:
             try:
-                tg.documento(cfg.chat_xml, doc.nome, doc.dados,
-                             montar_legenda(doc.titulo, doc.campos))
+                tg.documento(
+                    cfg.chat_xml, doc.nome, doc.dados, montar_legenda(doc.titulo, doc.campos)
+                )
             except ErroEnvio as e:
                 p.falhas.append(f"XML não enviado ({e})")
 
@@ -185,14 +208,28 @@ def avisar_problemas(p: Preparado, cfg: Config, tg, definitivo: bool = False) ->
         falhas = list(p.falhas)
         if not p.docs and not definitivo:
             falhas.append("Vou tentar de novo em silêncio nas próximas execuções.")
-        tg.mensagem(cfg.chat_willian, montar_legenda("🚨 Falha em anexos do e-mail", origem, falhas))
+        tg.mensagem(
+            cfg.chat_willian, montar_legenda("🚨 Falha em anexos do e-mail", origem, falhas)
+        )
     elif not p.docs:
-        tg.mensagem(cfg.chat_willian, montar_legenda(
-            "✉️ E-mail sem boleto reconhecido", origem, ["Nenhum PDF ou NF-e em anexo."]))
+        tg.mensagem(
+            cfg.chat_willian,
+            montar_legenda(
+                "✉️ E-mail sem boleto reconhecido", origem, ["Nenhum PDF ou NF-e em anexo."]
+            ),
+        )
 
 
-def processar_email(p: Preparado, h: str, estado: Estado, cfg: Config, tg, agora: datetime,
-                    forcar: bool = False, definitivo: bool = False) -> bool:
+def processar_email(
+    p: Preparado,
+    h: str,
+    estado: Estado,
+    cfg: Config,
+    tg,
+    agora: datetime,
+    forcar: bool = False,
+    definitivo: bool = False,
+) -> bool:
     """Envia o que já pode sair. Devolve True quando não resta nada a fazer no e-mail.
 
     Cada etapa concluída é salva: uma falha no meio não repete o que já foi enviado.
@@ -203,7 +240,8 @@ def processar_email(p: Preparado, h: str, estado: Estado, cfg: Config, tg, agora
     for imediatos in (True, False):  # Bess primeiro; contas mensais depois dos extras
         for b, doc in pares:
             if (b["fornecedor"] not in MENSAIS) == imediatos and (
-                    forcar or (b["status"] == "aguardando_envio" and pode_enviar(b, agora, cfg))):
+                forcar or (b["status"] == "aguardando_envio" and pode_enviar(b, agora, cfg))
+            ):
                 enviar_boleto(b, doc, estado, cfg, tg, agora)
         if imediatos and p.docs and not etapas.get("extras"):
             enviar_extras(p, cfg, tg)
@@ -213,7 +251,8 @@ def processar_email(p: Preparado, h: str, estado: Estado, cfg: Config, tg, agora
         avisar_problemas(p, cfg, tg, definitivo)
         etapas["avisado"] = True
     terminou = (bool(p.docs) or not p.falhas or definitivo) and not any(
-        b["status"] == "aguardando_envio" for b, _ in pares)
+        b["status"] == "aguardando_envio" for b, _ in pares
+    )
     if terminou:
         estado.vistos.add(h)
         estado.emails.pop(h, None)
@@ -227,13 +266,18 @@ def ler_email(caixa, uid: str, cfg: Config) -> tuple[Preparado, bool]:
     p = preparar_isolado(msg, cfg)
     if p is not None:
         return p, False
-    return Preparado(decodificar(msg["Subject"]), avaliar_autenticacao(msg, cfg.encaminhadores),
-                     [], [("A leitura dos anexos travou. Este e-mail não será tentado de novo; "
-                           "abra-o no Gmail.")], date.today()), True
+    return Preparado(
+        decodificar(msg["Subject"]),
+        avaliar_autenticacao(msg, cfg.encaminhadores),
+        [],
+        [("A leitura dos anexos travou. Este e-mail não será tentado de novo; abra-o no Gmail.")],
+        date.today(),
+    ), True
 
 
-def processar_caixa(modo: str, mensagens, estado: Estado, cfg: Config, caixa, tg,
-                    agora: datetime) -> int:
+def processar_caixa(
+    modo: str, mensagens, estado: Estado, cfg: Config, caixa, tg, agora: datetime
+) -> int:
     """Percorre os e-mails nos modos "novos" e "ultimos". Devolve quantos deram erro."""
     ultimos = modo == "ultimos"
     faltam = set(FORNECEDORES)
@@ -247,9 +291,14 @@ def processar_caixa(modo: str, mensagens, estado: Estado, cfg: Config, caixa, tg
             break
         processados.add(h)
         conhecidos = estado.do_email(h)
-        if (not ultimos and conhecidos and estado.emails.get(h, {}).get("avisado")
-                and not any(b["status"] == "aguardando_envio" and pode_enviar(b, agora, cfg)
-                            for b in conhecidos)):
+        if (
+            not ultimos
+            and conhecidos
+            and estado.emails.get(h, {}).get("avisado")
+            and not any(
+                b["status"] == "aguardando_envio" and pode_enviar(b, agora, cfg) for b in conhecidos
+            )
+        ):
             aguardando += 1  # já lido: só espera a data, sem baixar de novo
             continue
         try:
@@ -274,26 +323,32 @@ def processar_caixa(modo: str, mensagens, estado: Estado, cfg: Config, caixa, tg
             print(f"{h[:8]}: {', '.join(d.tipo for d in p.docs) or 'sem documentos'}")
     if ultimos and faltam:
         print("ultimos: não encontrado: " + ", ".join(sorted(faltam)))
-    print(f"{modo}: {feitos} e-mail(s) concluídos, {aguardando} aguardando a data de envio, "
-          f"{erros} com erro.")
+    print(
+        f"{modo}: {feitos} e-mail(s) concluídos, {aguardando} aguardando a data de envio, "
+        f"{erros} com erro."
+    )
     return erros
 
 
 def semear(mensagens, estado: Estado) -> None:
     """Marca tudo como visto, menos contas já registradas que ainda aguardam envio."""
-    aguardando = {b["hash_msg"] for b in estado.boletos.values()
-                  if b["status"] == "aguardando_envio"}
+    aguardando = {
+        b["hash_msg"] for b in estado.boletos.values() if b["status"] == "aguardando_envio"
+    }
     hashes = {h or hash_id(f"sem-message-id:{uid}") for uid, h in mensagens} - aguardando
     estado.vistos |= hashes
     estado.emails = {h: e for h, e in estado.emails.items() if h in aguardando}
     estado.inicializado = True
     estado.salvar()
-    print(f"seed: {len(hashes)} e-mail(s) marcados como vistos, {len(aguardando)} conta(s) "
-          "seguem aguardando envio.")
+    print(
+        f"seed: {len(hashes)} e-mail(s) marcados como vistos, {len(aguardando)} conta(s) "
+        "seguem aguardando envio."
+    )
 
 
-def executar(modo: str, cfg: Config, caixa, tg, caminho: Path = STATE,
-             agora: datetime | None = None) -> int:
+def executar(
+    modo: str, cfg: Config, caixa, tg, caminho: Path = STATE, agora: datetime | None = None
+) -> int:
     agora = agora or datetime.now(FUSO)
     estado = Estado.carregar(caminho)
     erros = 0
@@ -311,7 +366,9 @@ def executar(modo: str, cfg: Config, caixa, tg, caminho: Path = STATE,
         try:
             return caixa.listar()
         except (OSError, RuntimeError, imaplib.IMAP4.error) as e:
-            print(f"Gmail: {e if isinstance(e, RuntimeError) else type(e).__name__}", file=sys.stderr)
+            print(
+                f"Gmail: {e if isinstance(e, RuntimeError) else type(e).__name__}", file=sys.stderr
+            )
             return None
 
     if modo == "seed":
@@ -324,8 +381,9 @@ def executar(modo: str, cfg: Config, caixa, tg, caminho: Path = STATE,
     tg.silencioso = modo == "novos" and agora.hour < HORA_MINIMA
     etapa(sincronizar, estado, cfg, tg, agora)
     if modo == "novos" and not estado.inicializado:
-        print("Rode o modo 'seed' uma vez, para não enviar todos os boletos antigos.",
-              file=sys.stderr)
+        print(
+            "Rode o modo 'seed' uma vez, para não enviar todos os boletos antigos.", file=sys.stderr
+        )
         return 1
     if modo in ("novos", "ultimos"):
         mensagens = ler_caixa()
