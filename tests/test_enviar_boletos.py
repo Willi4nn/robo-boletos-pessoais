@@ -42,9 +42,10 @@ def formatar(l):
     return f"{l[:5]}.{l[5:10]} {l[10:15]}.{l[15:21]} {l[21:26]}.{l[26:32]} {l[32]} {l[33:]}"
 
 
-def gerar_arrecadacao(valor="00000012345"):
+def gerar_arrecadacao(valor="00000012345", segmento="3"):
     resto = valor + "9999" + "0" * 25
-    barra = "836" + str(eb.mod10("836" + resto)) + resto
+    inicio = f"8{segmento}6"
+    barra = inicio + str(eb.mod10(inicio + resto)) + resto
     blocos = [barra[i:i + 11] for i in range(0, 44, 11)]
     return " ".join(f"{b}-{eb.mod10(b)}" for b in blocos)
 
@@ -54,7 +55,8 @@ def gerar_pdf(*paginas, senha=None):
     for texto in paginas:
         pagina = pdf.add_blank_page(page_size=(900, 800))
         fonte = pdf.make_indirect(pikepdf.Dictionary(
-            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Courier))
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Courier,
+            Encoding=pikepdf.Name.WinAnsiEncoding))
         pagina.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=fonte))
         linhas = [re.sub(r"([\\()])", r"\\\1", l) for l in texto.split("\n")]
         ops = "BT /F1 8 Tf 12 TL 20 760 Td " + " ".join(f"({l}) Tj T*" for l in linhas) + " ET"
@@ -91,7 +93,7 @@ def gerar_email(anexos=(), de="Conta <conta@cemig.com.br>", ar=AR_OK, mid="<a@ex
 
 @pytest.fixture
 def cfg():
-    return eb.Config("eu@exemplo.com", "x", SENHA, "TOKEN-FICTICIO", "chat", "chat-xml",
+    return eb.Config("eu@exemplo.com", "x", SENHA, "TOKEN-FICTICIO", "willian", "mae", "chat-xml",
                      frozenset({"eu@exemplo.com"}))
 
 
@@ -191,11 +193,11 @@ def test_fator_de_vencimento_reiniciado():
 
 def test_arrecadacao():
     linha = gerar_arrecadacao()
-    l, = eb.extrair_arrecadacao(f"Codigo: {linha}\n")
+    l, = eb.extrair_arrecadacao(f"Codigo: {linha}\n", "3")
     assert l.valor == "123.45" and len(l.digitos) == 48
     for i in range(48):
         trocado = l.digitos[:i] + str((int(l.digitos[i]) + 1) % 10) + l.digitos[i + 1:]
-        assert eb.ler_arrecadacao(trocado) is None
+        assert eb.ler_arrecadacao(trocado, "3") is None
 
 
 # ---------------------------------------------------------------- autenticação
@@ -264,7 +266,7 @@ def test_senha_errada_vira_falha(cfg):
     assert p.docs == [] and "senha" in p.falhas[0]
     tg = FakeTelegram()
     assert eb.enviar(p, cfg, tg) is False
-    assert len(tg.msgs) == 1
+    assert [c for c, _ in tg.msgs] == ["willian"]
 
 
 def test_pix_de_outro_recebedor_nao_e_enviado(cfg):
@@ -295,8 +297,8 @@ def test_bess_separa_danfe_boleto_e_xml(cfg):
     assert p.docs[0].codigos == [boleto]
     tg = FakeTelegram()
     assert eb.enviar(p, cfg, tg)
-    assert [d[0] for d in tg.docs] == ["chat", "chat", "chat-xml"]
-    assert tg.msgs == [("chat", f"<code>{boleto}</code>")]
+    assert [d[0] for d in tg.docs] == ["mae", "mae", "chat-xml"]
+    assert tg.msgs == [("mae", f"<code>{boleto}</code>")]
 
 
 @pytest.mark.parametrize("dominio, envia_pix", [("bess.example", True), ("golpe.example", False)])
@@ -321,14 +323,90 @@ def test_pdf_com_paginas_demais_vira_falha(cfg):
     assert eb.preparar(gerar_email([("g.pdf", pdf)]), cfg).falhas
 
 
+AMBIENTE = {"GMAIL_USER": "Eu@exemplo.com", "GMAIL_APP_PASSWORD": "x", "CEMIG_PDF_PASS": "x",
+            "TELEGRAM_BOT_TOKEN": "x"}
+
+
 def test_config_do_ambiente():
-    env = dict.fromkeys(("GMAIL_APP_PASSWORD", "CEMIG_PDF_PASS", "TELEGRAM_BOT_TOKEN",
-                         "TELEGRAM_CHAT_ID"), "x")
-    env |= {"GMAIL_USER": "Eu@exemplo.com", "ENCAMINHADORES": "b@exemplo.com, ",
-            "TELEGRAM_CHAT_XML": "", "DOMINIOS_CEMIG": ""}
-    c = eb.Config.do_ambiente(env)
+    c = eb.Config.do_ambiente(AMBIENTE | {
+        "ENCAMINHADORES": "b@exemplo.com, ", "TELEGRAM_CHAT_XML": "", "DOMINIOS_CEMIG": "",
+        "TELEGRAM_CHAT_WILLIAN": "w", "TELEGRAM_CHAT_MAE": "m", "TELEGRAM_CHAT_ID": "reserva"})
     assert c.encaminhadores == {"eu@exemplo.com", "b@exemplo.com"}
-    assert c.dominios_cemig == {"cemig.com.br"} and not c.dominios_bess and c.chat_xml is None
+    assert c.dominios_cemig == {"cemig.com.br"} and c.dominios_bess == {"besstecidos.com.br"}
+    assert (c.chat_willian, c.chat_mae, c.chat_xml) == ("w", "m", None)
+
+
+@pytest.mark.parametrize("chats, esperado", [
+    ({"TELEGRAM_CHAT_ID": "r"}, ("r", "r")),
+    ({"TELEGRAM_CHAT_ID": "r", "TELEGRAM_CHAT_MAE": "m", "TELEGRAM_CHAT_WILLIAN": ""}, ("r", "m")),
+    ({"TELEGRAM_CHAT_WILLIAN": "w", "TELEGRAM_CHAT_MAE": "m"}, ("w", "m")),
+])
+def test_chat_id_e_so_reserva(chats, esperado):
+    c = eb.Config.do_ambiente(AMBIENTE | chats)
+    assert (c.chat_willian, c.chat_mae) == esperado
+
+
+def test_sem_destino_e_erro():
+    with pytest.raises(SystemExit, match="TELEGRAM_CHAT_MAE"):
+        eb.Config.do_ambiente(AMBIENTE | {"TELEGRAM_CHAT_WILLIAN": "w"})
+
+
+def email_de(dominio, pdf, **kw):
+    return gerar_email([("conta.pdf", pdf)], de=f"conta@{dominio}",
+                       ar=f"mx.google.com; dkim=pass header.i=@{dominio}", **kw)
+
+
+@pytest.mark.parametrize("tipo, dominio, recebedor, segmento, chat", [
+    ("copasa", "copasa.com.br", "COPASA MG", "2", "willian"),
+    ("copasa", "copasa.com.br", "SPPM ARRECADACAO", "2", "willian"),
+    ("algar", "algar.com.br", "ALGAR TELECOM SA", "4", "mae"),
+    ("cemig", "cemig.com.br", "CEMIG DISTRIBUICAO SA", "3", "mae"),
+])
+def test_concessionarias_e_destinos(cfg, tipo, dominio, recebedor, segmento, chat):
+    pix, linha = gerar_pix(recebedor), gerar_arrecadacao(segmento=segmento)
+    pdf = gerar_pdf(f"{tipo.upper()}\n{linha}\n{pix}")
+    p = eb.preparar(email_de(dominio, pdf), cfg)
+    assert [d.tipo for d in p.docs] == [tipo]
+    assert p.docs[0].codigos == [pix, re.sub(r"\D", "", linha)] and not p.docs[0].avisos
+    tg = FakeTelegram()
+    assert eb.enviar(p, cfg, tg)
+    assert {d[0] for d in tg.docs} | {m[0] for m in tg.msgs} == {chat}
+    # O mesmo PDF vindo de outro domínio não leva códigos.
+    assert eb.preparar(email_de("golpe.example", pdf), cfg).docs[0].codigos == []
+
+
+@pytest.mark.parametrize("tipo", ["copasa", "algar"])
+def test_recebedor_e_segmento_de_outra_empresa_sao_recusados(cfg, tipo):
+    pdf = gerar_pdf(f"{tipo.upper()}\n{gerar_arrecadacao(segmento='3')}\n{gerar_pix('CEMIG SA')}")
+    doc, = eb.preparar(email_de(f"{tipo}.com.br", pdf), cfg).docs
+    assert doc.codigos == [] and any("recebedor" in a for a in doc.avisos)
+
+
+def test_conta_que_cita_outra_empresa_segue_o_remetente(cfg):
+    pdf = gerar_pdf("COPASA\nAviso: CEMIG CEMIG CEMIG")
+    assert eb.preparar(email_de("copasa.com.br", pdf), cfg).docs[0].tipo == "copasa"
+
+
+@pytest.mark.parametrize("nome", ["BESS TECIDOS LTDA", "Bess Comércio de Tecidos Ltda",
+                                  "BESS COM. DE TECIDOS"])
+def test_nomes_da_bess(cfg, nome):
+    assert eb.doc_xml(gerar_xml(nome), "a.xml") is not None
+    doc, = eb.preparar(gerar_email([("d.pdf", gerar_pdf(f"DANFE\n{nome}"))]), cfg).docs
+    assert (doc.tipo, doc.destino) == ("danfe", "mae")
+
+
+def test_pix_da_bess_com_dominio_padrao(cfg):
+    boleto, pix = gerar_boleto(), gerar_pix("BESS COMERCIO DE TECIDOS")
+    pdf = gerar_pdf(f"BESS COMERCIO DE TECIDOS\n{formatar(boleto)}\n{pix}")
+    assert eb.preparar(email_de("besstecidos.com.br", pdf), cfg).docs[0].codigos == [pix, boleto]
+
+
+@pytest.mark.parametrize("texto", ["Loja Ficticia", "DANFE\nLoja Ficticia",
+                                   "Loja Ficticia\n" + formatar(gerar_boleto(conta="999997"))])
+def test_nao_identificado_vai_para_willian(cfg, texto):
+    tg = FakeTelegram()
+    eb.enviar(eb.preparar(gerar_email([("x.pdf", gerar_pdf(texto))]), cfg), cfg, tg)
+    assert [d[0] for d in tg.docs] == ["willian"] and tg.msgs == []
 
 
 def test_xml_ignorado_sem_chat_xml(cfg):

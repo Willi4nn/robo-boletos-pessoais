@@ -3,13 +3,16 @@
 Uso: python enviar_boletos.py [novos|ultimos|seed]
 
 Variáveis de ambiente obrigatórias:
-  GMAIL_USER, GMAIL_APP_PASSWORD, CEMIG_PDF_PASS, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+  GMAIL_USER, GMAIL_APP_PASSWORD, CEMIG_PDF_PASS, TELEGRAM_BOT_TOKEN
+Destinos no Telegram:
+  TELEGRAM_CHAT_WILLIAN  Copasa, documentos não identificados e avisos de falha
+  TELEGRAM_CHAT_MAE      Algar, Cemig e Bess Tecidos
+  TELEGRAM_CHAT_ID       usado no lugar de qualquer uma das duas que não existir
 Opcionais:
   TELEGRAM_CHAT_XML  chat que recebe os XML de NF-e (sem ela, os XML são ignorados)
   ENCAMINHADORES     seus outros endereços que encaminham boletos, separados por vírgula
   DOMINIOS_CEMIG     domínios de e-mail aceitos da Cemig (padrão: cemig.com.br)
-  DOMINIOS_BESS      domínios de e-mail da Bess; sem ela, o Pix da Bess só é enviado
-                     quando o e-mail foi encaminhado por você
+  DOMINIOS_BESS      domínios de e-mail aceitos da Bess (padrão: besstecidos.com.br)
 
 Os logs do Actions nunca recebem assunto, valores, nomes ou códigos de pagamento.
 """
@@ -45,9 +48,30 @@ STATE = Path(__file__).with_name("state.json")
 MODOS = ("novos", "ultimos", "seed")
 LIMITE_ULTIMOS = 40  # quantos e-mails recentes o modo "ultimos" examina
 
-BESS_NOME = "BESS TECIDOS"
+# Também "BESS COMERCIO DE TECIDOS" e "BESS COM. DE TECIDOS"; aplicado ao texto normalizado.
+BESS_NOME = re.compile(r"\bBESS (?:COM(?:ERCIO|\.)? (?:DE )?)?TECIDOS\b")
+BESS_DOMINIO = "besstecidos.com.br"
 BESS_BANCO, BESS_AGENCIA, BESS_CONTA = "341", "4459", "037554"  # Itaú 4459 / 03755-4
 CEMIG_DOMINIO = "cemig.com.br"
+
+
+@dataclass(frozen=True)
+class Concessionaria:
+    tipo: str
+    titulo: str
+    nome: str  # como aparece no texto da conta
+    dominio: str
+    recebedores: tuple[str, ...]  # aceitos na tag 59 do Pix
+    segmento: str  # 2º dígito da linha de 48: 2 saneamento, 3 energia, 4 telecom
+    destino: str
+
+
+CONCESSIONARIAS = (
+    Concessionaria("cemig", "⚡ Conta Cemig", "CEMIG", CEMIG_DOMINIO, ("CEMIG",), "3", "mae"),
+    Concessionaria("copasa", "💧 Conta Copasa", "COPASA", "copasa.com.br",
+                   ("COPASA", "SPPM"), "2", "willian"),
+    Concessionaria("algar", "📞 Conta Algar", "ALGAR", "algar.com.br", ("ALGAR",), "4", "mae"),
+)
 
 MAX_PAGINAS = 50
 MAX_SEGUNDOS_EMAIL = 60
@@ -69,29 +93,41 @@ class Config:
     gmail_pass: str = field(repr=False)
     cemig_pass: str = field(repr=False)
     token: str = field(repr=False)
-    chat: str = field(repr=False)
+    chat_willian: str = field(repr=False)
+    chat_mae: str = field(repr=False)
     chat_xml: str | None = field(default=None, repr=False)
     encaminhadores: frozenset[str] = frozenset()
     dominios_cemig: frozenset[str] = frozenset({CEMIG_DOMINIO})
-    dominios_bess: frozenset[str] = frozenset()
+    dominios_bess: frozenset[str] = frozenset({BESS_DOMINIO})
+
+    def chat(self, destino: str) -> str:
+        return self.chat_mae if destino == "mae" else self.chat_willian
+
+    def dominios(self, c: Concessionaria) -> frozenset[str]:
+        return self.dominios_cemig if c.tipo == "cemig" else frozenset({c.dominio})
 
     @classmethod
     def do_ambiente(cls, env=os.environ) -> Config:
         nomes = ("GMAIL_USER", "GMAIL_APP_PASSWORD", "CEMIG_PDF_PASS",
-                 "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+                 "TELEGRAM_BOT_TOKEN")
         faltam = [n for n in nomes if not env.get(n, "").strip()]
+        reserva = env.get("TELEGRAM_CHAT_ID", "").strip()
+        willian, mae = (env.get(n, "").strip() or reserva
+                        for n in ("TELEGRAM_CHAT_WILLIAN", "TELEGRAM_CHAT_MAE"))
+        faltam += [f"{n} (ou TELEGRAM_CHAT_ID)" for n, v in
+                   (("TELEGRAM_CHAT_WILLIAN", willian), ("TELEGRAM_CHAT_MAE", mae)) if not v]
         if faltam:
             raise SystemExit("Variáveis de ambiente ausentes: " + ", ".join(faltam))
-        usuario, senha, cemig, token, chat = (env[n].strip() for n in nomes)
+        usuario, senha, cemig, token = (env[n].strip() for n in nomes)
 
         def lista(nome: str) -> frozenset[str]:
             return frozenset(v.strip().lower() for v in env.get(nome, "").split(",") if v.strip())
 
-        return cls(usuario, senha.replace(" ", ""), cemig, token, chat,
+        return cls(usuario, senha.replace(" ", ""), cemig, token, willian, mae,
                    env.get("TELEGRAM_CHAT_XML", "").strip() or None,
                    lista("ENCAMINHADORES") | {usuario.lower()},
                    lista("DOMINIOS_CEMIG") or frozenset({CEMIG_DOMINIO}),
-                   lista("DOMINIOS_BESS"))
+                   lista("DOMINIOS_BESS") or frozenset({BESS_DOMINIO}))
 
 
 # ---------------------------------------------------------------------- estado
@@ -396,9 +432,9 @@ def ler_boleto(digitos: str, referencia: date) -> Linha | None:
                  vencimento_do_fator(int(digitos[33:37]), referencia), bess)
 
 
-def ler_arrecadacao(digitos: str) -> Linha | None:
-    """Linha de conta de energia (48 dígitos: produto 8, segmento 3)."""
-    if not re.fullmatch(r"83[6-9][0-9]{45}", digitos):
+def ler_arrecadacao(digitos: str, segmento: str) -> Linha | None:
+    """Linha de concessionária (48 dígitos: produto 8 e o segmento esperado)."""
+    if not re.fullmatch(rf"8{segmento}[6-9][0-9]{{45}}", digitos):
         return None
     dv = mod10 if digitos[2] in "67" else mod11_arrecadacao
     blocos = [digitos[i:i + 12] for i in range(0, 48, 12)]
@@ -416,7 +452,7 @@ RE_BOLETO = re.compile(
     rf"(?<!\d)(?=(\d{{5}}{_E}\d{{5}}{_E}\d{{5}}{_E}\d{{6}}{_E}\d{{5}}{_E}\d{{6}}{_E}\d{_E}\d{{14}})(?!\d))",
     re.ASCII)
 RE_ARRECADACAO = re.compile(
-    r"(?<!\d)(?=(83\d{9}[-.\s]{0,3}\d(?:\s{0,5}\d{11}[-.\s]{0,3}\d){3})(?!\d))", re.ASCII)
+    r"(?<!\d)(?=(8\d{10}[-.\s]{0,3}\d(?:\s{0,5}\d{11}[-.\s]{0,3}\d){3})(?!\d))", re.ASCII)
 
 
 def _linhas(regex, ler, texto: str) -> list[Linha]:
@@ -432,8 +468,8 @@ def extrair_boletos(texto: str, referencia: date) -> list[Linha]:
     return _linhas(RE_BOLETO, lambda d: ler_boleto(d, referencia), texto)
 
 
-def extrair_arrecadacao(texto: str) -> list[Linha]:
-    return _linhas(RE_ARRECADACAO, ler_arrecadacao, texto)
+def extrair_arrecadacao(texto: str, segmento: str) -> list[Linha]:
+    return _linhas(RE_ARRECADACAO, lambda d: ler_arrecadacao(d, segmento), texto)
 
 
 # ------------------------------------------------------------------ documentos
@@ -441,16 +477,18 @@ def extrair_arrecadacao(texto: str) -> list[Linha]:
 
 @dataclass
 class Doc:
-    tipo: str  # cemig, boleto, danfe, outro, xml
+    tipo: str  # cemig, copasa, algar, boleto, danfe, outro, xml
     titulo: str
     nome: str
     dados: bytes = field(repr=False)
     campos: list[tuple[str, str, int]] = field(default_factory=list, repr=False)
     codigos: list[str] = field(default_factory=list, repr=False)
     avisos: list[str] = field(default_factory=list)
+    destino: str = "willian"  # só vai para "mae" o que foi reconhecido como dela
 
 
-ORDEM = {"cemig": 0, "boleto": 1, "danfe": 2, "outro": 3, "xml": 4}
+PAGAVEIS = (*(c.tipo for c in CONCESSIONARIAS), "boleto")
+ORDEM = {tipo: i for i, tipo in enumerate((*PAGAVEIS, "danfe", "outro", "xml"))}
 
 
 def normalizar(texto: str) -> str:
@@ -507,24 +545,36 @@ def tipo_da_pagina(texto: str) -> str | None:
     return None
 
 
-def _nome_confere(pix: Pix, esperado: str) -> bool:
-    return re.search(rf"\b{esperado}\b", normalizar(pix.nome)) is not None
+def _nome_confere(pix: Pix, esperados: tuple[str, ...]) -> bool:
+    return re.search(rf"\b(?:{'|'.join(esperados)})\b", normalizar(pix.nome)) is not None
 
 
-def _pix_conferido(doc: Doc, texto: str, esperado: str) -> list[Pix]:
+def _pix_conferido(doc: Doc, texto: str, esperados: tuple[str, ...]) -> list[Pix]:
     todos, invalido = extrair_pix(texto)
-    bons = [p for p in todos if _nome_confere(p, esperado)]
+    bons = [p for p in todos if _nome_confere(p, esperados)]
     if invalido:
         doc.avisos.append("Há um Pix inválido no PDF (CRC ou estrutura); não enviado.")
     if len(bons) < len(todos):
-        doc.avisos.append(f"Há um Pix com recebedor diferente de {esperado}; não enviado.")
+        doc.avisos.append(f"Há um Pix com recebedor diferente de {' ou '.join(esperados)}; "
+                          "não enviado.")
     return bons
 
 
-def doc_cemig(dados: bytes, nome: str, texto: str, oficial: bool) -> Doc:
-    doc = Doc("cemig", "⚡ Conta Cemig", nome, dados)
-    pix = _pix_conferido(doc, texto, "CEMIG")
-    linhas = extrair_arrecadacao(texto)
+def identificar_concessionaria(texto: str, auth: Auth, cfg: Config) -> Concessionaria | None:
+    """Pelo nome no texto. Se houver mais de um, decide o remetente; depois, o mais citado."""
+    citadas = [(len(re.findall(rf"\b{c.nome}\b", texto)), c) for c in CONCESSIONARIAS]
+    citadas = [(n, c) for n, c in citadas if n]
+    if not citadas:
+        return None
+    return max(citadas, key=lambda x: (
+        auth.status == "ok" and auth.comprova(cfg.dominios(x[1])), x[0]))[1]
+
+
+def doc_concessionaria(c: Concessionaria, dados: bytes, nome: str, texto: str,
+                       oficial: bool) -> Doc:
+    doc = Doc(c.tipo, c.titulo, nome, dados, destino=c.destino)
+    pix = _pix_conferido(doc, texto, c.recebedores)
+    linhas = extrair_arrecadacao(texto, c.segmento)
     valor = next((v for v in [*(p.valor for p in pix), *(l.valor for l in linhas)] if v), None)
     if reais(valor):
         doc.campos.append(("Valor", reais(valor), 30))
@@ -533,7 +583,7 @@ def doc_cemig(dados: bytes, nome: str, texto: str, oficial: bool) -> Doc:
     if not oficial:
         # O nome na tag 59 é texto livre e a senha do PDF pode ter vazado:
         # só o remetente autenticado comprova a origem.
-        doc.avisos.append("Origem não comprovada como Cemig: códigos de pagamento "
+        doc.avisos.append(f"Origem não comprovada como {c.nome.title()}: códigos de pagamento "
                           "NÃO enviados. Pode ser golpe; confira antes de pagar.")
         return doc
     doc.codigos = [p.payload for p in pix] + [l.digitos for l in linhas]
@@ -544,6 +594,8 @@ def doc_cemig(dados: bytes, nome: str, texto: str, oficial: bool) -> Doc:
 
 def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date, oficial: bool) -> Doc:
     doc = Doc("boleto", "🧾 Boleto Bess Tecidos", nome, dados)
+    if BESS_NOME.search(normalizar(texto)):
+        doc.destino = "mae"
     linhas = extrair_boletos(texto, referencia)
     boas = [l for l in linhas if l.conta_bess]
     if len(boas) < len(linhas) or not linhas:
@@ -553,12 +605,13 @@ def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date, oficial: b
     if not boas:
         doc.titulo = "🧾 Boleto NÃO conferido"
         return doc
+    doc.destino = "mae"
     doc.campos.append(("Conta", "Itaú 4459 / 03755-4 ✔", 40))
     for l in boas:
         quando = f"{l.vencimento:%d/%m/%Y}" if l.vencimento else "sem data"
         doc.campos.append(("Vencimento", f"{quando}, {reais(l.valor) or 'sem valor'}", 60))
     # A linha digitável contém a conta conferida; o Pix não, então depende do remetente.
-    pix = _pix_conferido(doc, texto, "BESS")
+    pix = _pix_conferido(doc, texto, ("BESS",))
     if pix and not oficial:
         doc.avisos.append("Pix não enviado: remetente não confirmado como Bess. "
                           "Use a linha digitável, que foi conferida.")
@@ -573,8 +626,9 @@ def docs_do_pdf(dados: bytes, nome: str, cfg: Config, auth: Auth, referencia: da
     paginas = textos_das_paginas(dados)
     texto = "\n".join(paginas)
     n = normalizar(texto)
-    if re.search(r"\bCEMIG\b", n) and BESS_NOME not in n:
-        return [doc_cemig(dados, nome, texto, auth.comprova(cfg.dominios_cemig))]
+    c = None if BESS_NOME.search(n) else identificar_concessionaria(n, auth, cfg)
+    if c:
+        return [doc_concessionaria(c, dados, nome, texto, auth.comprova(cfg.dominios(c)))]
 
     # Um mesmo PDF pode trazer DANFE e boleto: separa por página. Página sem
     # marca própria acompanha a anterior (ou a primeira identificada).
@@ -582,7 +636,7 @@ def docs_do_pdf(dados: bytes, nome: str, cfg: Config, auth: Auth, referencia: da
     atual = next((t for t in tipos if t), None)
     if atual is None:
         return [Doc("outro", "📄 Documento não identificado", nome, dados,
-                    avisos=["Não reconheci como Cemig nem Bess; nenhum código extraído."])]
+                    avisos=["Não reconheci o emissor; nenhum código extraído."])]
     grupos: dict[str, list[int]] = {}
     for i, t in enumerate(tipos):
         atual = t or atual
@@ -596,8 +650,8 @@ def docs_do_pdf(dados: bytes, nome: str, cfg: Config, auth: Auth, referencia: da
         if tipo == "boleto":
             docs.append(doc_boleto(parte, nome_parte, texto_parte, referencia,
                                    auth.comprova(cfg.dominios_bess)))
-        elif BESS_NOME in normalizar(texto_parte):
-            docs.append(Doc("danfe", "📦 DANFE Bess Tecidos", nome_parte, parte))
+        elif BESS_NOME.search(normalizar(texto_parte)):
+            docs.append(Doc("danfe", "📦 DANFE Bess Tecidos", nome_parte, parte, destino="mae"))
         else:
             docs.append(Doc("outro", "📄 DANFE de outro emitente", nome_parte, parte))
     return docs
@@ -614,7 +668,7 @@ def doc_xml(dados: bytes, nome: str) -> Doc | None:
     ns = "{http://www.portalfiscal.inf.br/nfe}"
     if raiz.tag not in (ns + "nfeProc", ns + "NFe"):
         return None
-    if BESS_NOME not in normalizar(raiz.findtext(f".//{ns}emit/{ns}xNome") or ""):
+    if not BESS_NOME.search(normalizar(raiz.findtext(f".//{ns}emit/{ns}xNome") or "")):
         return None
     numero = raiz.findtext(f".//{ns}ide/{ns}nNF") or "?"
     return Doc("xml", "🗂️ XML NF-e Bess Tecidos", nome, dados, campos=[("NF-e", numero, 20)])
@@ -790,7 +844,8 @@ class Telegram:
 def enviar(p: Preparado, cfg: Config, tg) -> bool:
     """Envia os documentos. Devolve True se o e-mail pode ser marcado como visto.
 
-    Erro no chat principal sobe como ErroEnvio: o e-mail fica para a próxima.
+    Cada documento vai para o chat do seu destino; avisos sobre o e-mail, para o
+    Willian. Erro nesses chats sobe como ErroEnvio: o e-mail fica para a próxima.
     """
     origem = [("Remetente", p.auth.texto, 120), ("Assunto", p.assunto or "(sem assunto)", 150)]
     enviados = 0
@@ -803,15 +858,16 @@ def enviar(p: Preparado, cfg: Config, tg) -> bool:
                 except ErroEnvio as e:
                     p.falhas.append(f"XML não enviado ({e})")
             continue
-        tg.documento(cfg.chat, doc.nome, doc.dados,
+        chat = cfg.chat(doc.destino)
+        tg.documento(chat, doc.nome, doc.dados,
                      montar_legenda(doc.titulo, doc.campos + origem, doc.avisos))
         enviados += 1
         for codigo in doc.codigos:
-            tg.codigo(cfg.chat, codigo)
+            tg.codigo(chat, codigo)
     if p.falhas:
-        tg.mensagem(cfg.chat, montar_legenda("🚨 Falha em anexos do e-mail", origem, p.falhas))
+        tg.mensagem(cfg.chat_willian, montar_legenda("🚨 Falha em anexos do e-mail", origem, p.falhas))
     elif not p.docs:
-        tg.mensagem(cfg.chat, montar_legenda(
+        tg.mensagem(cfg.chat_willian, montar_legenda(
             "✉️ E-mail sem boleto reconhecido", origem, ["Nenhum PDF ou NF-e em anexo."]))
     return enviados > 0 or not p.falhas
 
@@ -831,7 +887,7 @@ def executar(modo: str, cfg: Config, caixa, tg, caminho: Path = STATE) -> int:
         return 0
 
     erros = enviados = 0
-    faltam = {"cemig", "boleto"}  # só para o modo "ultimos"
+    faltam = set(PAGAVEIS)  # só para o modo "ultimos"
     fila = mensagens if modo == "novos" else mensagens[::-1][:LIMITE_ULTIMOS]
     processados: set[str] = set()
     for uid, h in fila:

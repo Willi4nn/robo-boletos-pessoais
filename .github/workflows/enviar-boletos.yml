@@ -46,6 +46,8 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           CEMIG_PDF_PASS: ${{ secrets.CEMIG_PDF_PASS }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_WILLIAN: ${{ secrets.TELEGRAM_CHAT_WILLIAN }}
+          TELEGRAM_CHAT_MAE: ${{ secrets.TELEGRAM_CHAT_MAE }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_CHAT_XML: ${{ secrets.TELEGRAM_CHAT_XML }}
           ENCAMINHADORES: ${{ secrets.ENCAMINHADORES }}
