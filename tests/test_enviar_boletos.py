@@ -273,9 +273,14 @@ def test_pix_de_outro_recebedor_nao_e_enviado(cfg):
     assert doc.codigos == [] and any("recebedor" in a for a in doc.avisos)
 
 
-def test_cemig_sem_prova_de_origem_nao_envia_codigos(cfg):
-    pdf = gerar_pdf("CEMIG DISTRIBUICAO\n" + gerar_pix())
-    doc, = eb.preparar(gerar_email([("c.pdf", pdf)], ar=None), cfg).docs
+AR_GOLPE = "mx.google.com; dkim=pass header.i=@golpe.example"
+
+
+@pytest.mark.parametrize("senha", [None, SENHA])
+@pytest.mark.parametrize("de, ar", [("x@cemig.com.br", None), ("x@golpe.example", AR_GOLPE)])
+def test_cemig_sem_prova_de_origem_nao_envia_codigos(cfg, senha, de, ar):
+    pdf = gerar_pdf("CEMIG DISTRIBUICAO\n" + gerar_pix(), senha=senha)
+    doc, = eb.preparar(gerar_email([("c.pdf", pdf)], de=de, ar=ar), cfg).docs
     assert doc.codigos == [] and "Origem não comprovada" in doc.avisos[0]
 
 
@@ -292,6 +297,38 @@ def test_bess_separa_danfe_boleto_e_xml(cfg):
     assert eb.enviar(p, cfg, tg)
     assert [d[0] for d in tg.docs] == ["chat", "chat", "chat-xml"]
     assert tg.msgs == [("chat", f"<code>{boleto}</code>")]
+
+
+@pytest.mark.parametrize("dominio, envia_pix", [("bess.example", True), ("golpe.example", False)])
+def test_pix_da_bess_exige_dominio_configurado(cfg, dominio, envia_pix):
+    cfg.dominios_bess = frozenset({"bess.example"})
+    boleto, pix = gerar_boleto(), gerar_pix("BESS TECIDOS LTDA")
+    pdf = gerar_pdf(f"BESS TECIDOS\n{formatar(boleto)}\n{pix}")
+    ar = f"mx.google.com; dkim=pass header.i=@{dominio}"
+    doc, = eb.preparar(gerar_email([("b.pdf", pdf)], de=f"nf@{dominio}", ar=ar), cfg).docs
+    assert doc.codigos == ([pix, boleto] if envia_pix else [boleto])
+
+
+def test_pix_malicioso_tem_limite_de_tentativas(monkeypatch):
+    chamadas = []
+    monkeypatch.setattr(eb, "validar_pix", lambda t: chamadas.append(1))
+    assert eb.extrair_pix("000201\n" * 5000) == ([], True)
+    assert len(chamadas) == eb.MAX_TENTATIVAS_PIX
+
+
+def test_pdf_com_paginas_demais_vira_falha(cfg):
+    pdf = gerar_pdf(*["x"] * (eb.MAX_PAGINAS + 1))
+    assert eb.preparar(gerar_email([("g.pdf", pdf)]), cfg).falhas
+
+
+def test_config_do_ambiente():
+    env = dict.fromkeys(("GMAIL_APP_PASSWORD", "CEMIG_PDF_PASS", "TELEGRAM_BOT_TOKEN",
+                         "TELEGRAM_CHAT_ID"), "x")
+    env |= {"GMAIL_USER": "Eu@exemplo.com", "ENCAMINHADORES": "b@exemplo.com, ",
+            "TELEGRAM_CHAT_XML": "", "DOMINIOS_CEMIG": ""}
+    c = eb.Config.do_ambiente(env)
+    assert c.encaminhadores == {"eu@exemplo.com", "b@exemplo.com"}
+    assert c.dominios_cemig == {"cemig.com.br"} and not c.dominios_bess and c.chat_xml is None
 
 
 def test_xml_ignorado_sem_chat_xml(cfg):

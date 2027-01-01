@@ -38,6 +38,8 @@ jobs:
       - run: pip install -r requirements.txt
 
       - name: Enviar boletos
+        # Menor que o do job: se estourar, o passo seguinte ainda salva o state.json
+        timeout-minutes: 10
         env:
           MODO: ${{ inputs.modo || 'novos' }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
@@ -47,6 +49,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_CHAT_XML: ${{ secrets.TELEGRAM_CHAT_XML }}
           ENCAMINHADORES: ${{ secrets.ENCAMINHADORES }}
+          DOMINIOS_CEMIG: ${{ secrets.DOMINIOS_CEMIG }}
+          DOMINIOS_BESS: ${{ secrets.DOMINIOS_BESS }}
         run: python enviar_boletos.py "$MODO"
 
       # Roda mesmo se um e-mail falhou, para não reenviar os que deram certo.

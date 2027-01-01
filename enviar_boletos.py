@@ -7,6 +7,9 @@ Variáveis de ambiente obrigatórias:
 Opcionais:
   TELEGRAM_CHAT_XML  chat que recebe os XML de NF-e (sem ela, os XML são ignorados)
   ENCAMINHADORES     seus outros endereços que encaminham boletos, separados por vírgula
+  DOMINIOS_CEMIG     domínios de e-mail aceitos da Cemig (padrão: cemig.com.br)
+  DOMINIOS_BESS      domínios de e-mail da Bess; sem ela, o Pix da Bess só é enviado
+                     quando o e-mail foi encaminhado por você
 
 Os logs do Actions nunca recebem assunto, valores, nomes ou códigos de pagamento.
 """
@@ -45,6 +48,9 @@ BESS_NOME = "BESS TECIDOS"
 BESS_BANCO, BESS_AGENCIA, BESS_CONTA = "341", "4459", "037554"  # Itaú 4459 / 03755-4
 CEMIG_DOMINIO = "cemig.com.br"
 
+MAX_PAGINAS = 50
+MAX_TENTATIVAS_PIX = 20_000  # por documento; um PDF malicioso não pode travar a fila
+
 LIMITE_LEGENDA = 1024
 
 
@@ -64,6 +70,8 @@ class Config:
     chat: str = field(repr=False)
     chat_xml: str | None = field(default=None, repr=False)
     encaminhadores: frozenset[str] = frozenset()
+    dominios_cemig: frozenset[str] = frozenset({CEMIG_DOMINIO})
+    dominios_bess: frozenset[str] = frozenset()
 
     @classmethod
     def do_ambiente(cls, env=os.environ) -> Config:
@@ -73,10 +81,15 @@ class Config:
         if faltam:
             raise SystemExit("Variáveis de ambiente ausentes: " + ", ".join(faltam))
         usuario, senha, cemig, token, chat = (env[n].strip() for n in nomes)
-        outros = env.get("ENCAMINHADORES", "").split(",")
+
+        def lista(nome: str) -> frozenset[str]:
+            return frozenset(v.strip().lower() for v in env.get(nome, "").split(",") if v.strip())
+
         return cls(usuario, senha.replace(" ", ""), cemig, token, chat,
                    env.get("TELEGRAM_CHAT_XML", "").strip() or None,
-                   frozenset(e.strip().lower() for e in [usuario, *outros] if e.strip()))
+                   lista("ENCAMINHADORES") | {usuario.lower()},
+                   lista("DOMINIOS_CEMIG") or frozenset({CEMIG_DOMINIO}),
+                   lista("DOMINIOS_BESS"))
 
 
 # ---------------------------------------------------------------------- estado
@@ -163,6 +176,11 @@ class Auth:
     @property
     def confiavel(self) -> bool:
         return self.status in ("ok", "encaminhado_por_voce")
+
+    def comprova(self, dominios) -> bool:
+        """Autenticado E de um domínio esperado, ou encaminhado por você."""
+        return self.status == "encaminhado_por_voce" or (self.status == "ok" and any(
+            self.dominio == d or self.dominio.endswith("." + d) for d in dominios))
 
 
 def mesmo_dominio(a: str, b: str) -> bool:
@@ -292,12 +310,16 @@ def extrair_pix(texto: str) -> tuple[list[Pix], bool]:
     """
     achados: list[Pix] = []
     invalido = False
+    tentativas = 0
     texto = texto.replace("\xa0", " ").replace("\r", "")
     for m in re.finditer("000201", texto):
         linhas = texto[m.start():m.start() + 900].split("\n")[:12]
         validos: dict[str, Pix] = {}
         for n in range(1, len(linhas) + 1):
             for juntas in itertools.product(("", " "), repeat=n - 1):
+                tentativas += 1
+                if tentativas > MAX_TENTATIVAS_PIX:
+                    return achados, True
                 tentativa = linhas[0] + "".join(j + l for j, l in zip(juntas, linhas[1:n]))
                 if pix := validar_pix(tentativa):
                     validos[pix.payload] = pix
@@ -441,16 +463,16 @@ def reais(valor: str | None) -> str | None:
         return None
 
 
-def destrancar(dados: bytes, senha: str) -> tuple[bytes, bool]:
-    """Remove a senha do PDF em memória. Devolve (bytes, se a senha foi usada)."""
+def destrancar(dados: bytes, senha: str) -> bytes:
+    """Remove a criptografia do PDF em memória."""
     try:
         with pikepdf.open(io.BytesIO(dados)) as pdf:
             if not pdf.is_encrypted:
-                return dados, False
-            return _salvar(pdf), False  # só restrições, sem senha de abertura
+                return dados
+            return _salvar(pdf)  # só restrições, sem senha de abertura
     except pikepdf.PasswordError:
         with pikepdf.open(io.BytesIO(dados), password=senha) as pdf:
-            return _salvar(pdf), True
+            return _salvar(pdf)
 
 
 def _salvar(pdf: pikepdf.Pdf) -> bytes:
@@ -460,7 +482,10 @@ def _salvar(pdf: pikepdf.Pdf) -> bytes:
 
 
 def textos_das_paginas(dados: bytes) -> list[str]:
-    return [p.extract_text() or "" for p in pypdf.PdfReader(io.BytesIO(dados)).pages]
+    paginas = pypdf.PdfReader(io.BytesIO(dados)).pages
+    if len(paginas) > MAX_PAGINAS:
+        raise ValueError("PDF com páginas demais")
+    return [p.extract_text() or "" for p in paginas]
 
 
 def recortar(dados: bytes, paginas: list[int]) -> bytes:
@@ -494,33 +519,28 @@ def _pix_conferido(doc: Doc, texto: str, esperado: str) -> list[Pix]:
     return bons
 
 
-def doc_cemig(dados: bytes, nome: str, texto: str, usou_senha: bool, auth: Auth) -> Doc:
+def doc_cemig(dados: bytes, nome: str, texto: str, oficial: bool) -> Doc:
     doc = Doc("cemig", "⚡ Conta Cemig", nome, dados)
     pix = _pix_conferido(doc, texto, "CEMIG")
     linhas = extrair_arrecadacao(texto)
-    oficial = auth.status == "encaminhado_por_voce" or (
-        auth.status == "ok" and (auth.dominio == CEMIG_DOMINIO
-                                 or auth.dominio.endswith("." + CEMIG_DOMINIO)))
     valor = next((v for v in [*(p.valor for p in pix), *(l.valor for l in linhas)] if v), None)
     if reais(valor):
         doc.campos.append(("Valor", reais(valor), 30))
     if pix:
         doc.campos.append(("Recebedor Pix", pix[0].nome, 40))
-    if not oficial and not usou_senha:
-        # Nem o remetente nem a senha do PDF comprovam a origem: pode ser golpe.
-        doc.avisos.append("Origem não comprovada (remetente e PDF sem senha): "
-                          "códigos de pagamento NÃO enviados.")
-        return doc
     if not oficial:
-        doc.avisos.append(f"Remetente não confirmado como {CEMIG_DOMINIO}; "
-                          "confira o recebedor no app do banco.")
+        # O nome na tag 59 é texto livre e a senha do PDF pode ter vazado:
+        # só o remetente autenticado comprova a origem.
+        doc.avisos.append("Origem não comprovada como Cemig: códigos de pagamento "
+                          "NÃO enviados. Pode ser golpe; confira antes de pagar.")
+        return doc
     doc.codigos = [p.payload for p in pix] + [l.digitos for l in linhas]
     if not doc.codigos:
         doc.avisos.append("Nenhum Pix ou linha digitável válido no texto; use o PDF.")
     return doc
 
 
-def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date) -> Doc:
+def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date, oficial: bool) -> Doc:
     doc = Doc("boleto", "🧾 Boleto Bess Tecidos", nome, dados)
     linhas = extrair_boletos(texto, referencia)
     boas = [l for l in linhas if l.conta_bess]
@@ -535,18 +555,24 @@ def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date) -> Doc:
     for l in boas:
         quando = f"{l.vencimento:%d/%m/%Y}" if l.vencimento else "sem data"
         doc.campos.append(("Vencimento", f"{quando}, {reais(l.valor) or 'sem valor'}", 60))
-    doc.codigos = [p.payload for p in _pix_conferido(doc, texto, "BESS")]
+    # A linha digitável contém a conta conferida; o Pix não, então depende do remetente.
+    pix = _pix_conferido(doc, texto, "BESS")
+    if pix and not oficial:
+        doc.avisos.append("Pix não enviado: remetente não confirmado como Bess. "
+                          "Use a linha digitável, que foi conferida.")
+        pix = []
+    doc.codigos = [p.payload for p in pix]
     doc.codigos += [l.digitos for l in boas]
     return doc
 
 
 def docs_do_pdf(dados: bytes, nome: str, cfg: Config, auth: Auth, referencia: date) -> list[Doc]:
-    dados, usou_senha = destrancar(dados, cfg.cemig_pass)
+    dados = destrancar(dados, cfg.cemig_pass)
     paginas = textos_das_paginas(dados)
     texto = "\n".join(paginas)
     n = normalizar(texto)
     if re.search(r"\bCEMIG\b", n) and BESS_NOME not in n:
-        return [doc_cemig(dados, nome, texto, usou_senha, auth)]
+        return [doc_cemig(dados, nome, texto, auth.comprova(cfg.dominios_cemig))]
 
     # Um mesmo PDF pode trazer DANFE e boleto: separa por página. Página sem
     # marca própria acompanha a anterior (ou a primeira identificada).
@@ -566,7 +592,8 @@ def docs_do_pdf(dados: bytes, nome: str, cfg: Config, auth: Auth, referencia: da
         nome_parte = nome if len(grupos) == 1 else f"{tipo}-{nome}"
         texto_parte = "\n".join(paginas[i] for i in indices)
         if tipo == "boleto":
-            docs.append(doc_boleto(parte, nome_parte, texto_parte, referencia))
+            docs.append(doc_boleto(parte, nome_parte, texto_parte, referencia,
+                                   auth.comprova(cfg.dominios_bess)))
         elif BESS_NOME in normalizar(texto_parte):
             docs.append(Doc("danfe", "📦 DANFE Bess Tecidos", nome_parte, parte))
         else:
