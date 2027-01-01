@@ -20,7 +20,7 @@ on:
           - resumo
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: enviar-boletos
@@ -29,6 +29,8 @@ concurrency:
 jobs:
   enviar:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write  # grava o state.json
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7

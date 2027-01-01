@@ -5,11 +5,25 @@ import re
 from datetime import date
 
 import pytest
+from test_enviar_boletos import (
+    SENHA,
+    FakeCaixa,
+    FakeTelegram,
+    brt,
+    email_de,
+    formatar,
+    gerar_arrecadacao,
+    gerar_boleto,
+    gerar_email,
+    gerar_pdf,
+    gerar_pix,
+    gerar_xml,
+)
 
 import enviar_boletos as eb
-from test_enviar_boletos import (
-    SENHA, FakeCaixa, FakeTelegram, brt, cfg, email_de, formatar,  # noqa: F401
-    gerar_arrecadacao, gerar_boleto, gerar_pdf, gerar_pix, gerar_xml, gerar_email)
+import parsers
+import telegram_client as tc
+from state import CAMPOS_BOLETO, Estado, calcular_anomalia, hash_id
 
 DOMINIOS = {"copasa": "copasa.com.br", "algar": "algar.com.br", "cemig": "cemig.com.br",
             "bess": "besstecidos.com.br"}
@@ -36,7 +50,7 @@ def state(tmp_path):
 
 def boleto(estado, n, fornecedor="cemig", status="pendente", venc="2027-01-25", valor=10000, **extra):
     id12 = f"{n:012x}"
-    estado.boletos[id12] = eb.CAMPOS_BOLETO | {
+    estado.boletos[id12] = CAMPOS_BOLETO | {
         "id12": id12, "hash_msg": f"{n:064x}", "fornecedor": fornecedor, "status": status,
         "referencia": "2026-12", "vencimento": venc, "valor_centavos": valor,
         "recebido_em": "2027-01-05", "enviado_em": "2027-01-17T08:15-03:00",
@@ -48,7 +62,7 @@ def boleto(estado, n, fornecedor="cemig", status="pendente", venc="2027-01-25", 
 
 @pytest.fixture
 def estado(state):
-    e = eb.Estado.carregar(state)
+    e = Estado.carregar(state)
     return e
 
 
@@ -74,7 +88,7 @@ def test_bess_imediato_e_mensais_a_partir_do_dia_17(state, cfg):
     assert eb.executar("novos", cfg, caixa, tg, state, brt(2027, 1, 5, 2)) == 0
     assert [d[0] for d in tg.docs] == ["mae"] and "Bess" in tg.docs[0][3]
     assert all(d["disable_notification"] == "true" for d in tg.de("sendDocument"))  # madrugada
-    status = {b["fornecedor"]: b["status"] for b in eb.Estado.carregar(state).boletos.values()}
+    status = {b["fornecedor"]: b["status"] for b in Estado.carregar(state).boletos.values()}
     assert status == {"bess": "pendente", "copasa": "aguardando_envio", "algar": "aguardando_envio"}
 
     caixa.baixar = None  # enquanto espera a data, não baixa o e-mail de novo
@@ -126,11 +140,11 @@ def test_gmail_fora_do_ar_nao_impede_lembrete(state, estado, cfg):
 def test_configuracao_opcional_com_fallback():
     base = dict.fromkeys(("GMAIL_USER", "GMAIL_APP_PASSWORD", "CEMIG_PDF_PASS",
                           "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"), "x")
-    c = eb.Config.do_ambiente(base | {"DIA_ENVIO_MENSAIS": "", "DIAS_RESUMO": "abc",
+    c = parsers.Config.do_ambiente(base | {"DIA_ENVIO_MENSAIS": "", "DIAS_RESUMO": "abc",
                                       "PERCENTUAL_ANOMALIA": "-3"})
     assert (c.dia_envio, c.dias_resumo, c.antecedencia, c.anomalia, c.usuarios) == (
         17, (17, 20), 2, 25, frozenset())
-    c = eb.Config.do_ambiente(base | {"DIA_ENVIO_MENSAIS": "10", "DIAS_RESUMO": "12, 10",
+    c = parsers.Config.do_ambiente(base | {"DIA_ENVIO_MENSAIS": "10", "DIAS_RESUMO": "12, 10",
                                       "TELEGRAM_ALLOWED_USER_IDS": "7,8"})
     assert (c.dia_envio, c.dias_resumo, c.usuarios) == (10, (10, 12), {"7", "8"})
 
@@ -159,7 +173,7 @@ def test_legenda_completa_e_botao_so_no_boleto(state, cfg):
 
 def test_botoes_cabem_em_64_bytes(estado):
     for status, acao, texto in (("pendente", "p", "✅ Marcar como pago"), ("pago", "d", "↩️ Desfazer (Pago)")):
-        botao = eb.teclado_boleto(boleto(estado, 0xabcdef, status=status))["inline_keyboard"][0][0]
+        botao = tc.teclado_boleto(boleto(estado, 0xabcdef, status=status))["inline_keyboard"][0][0]
         assert botao == {"text": texto, "callback_data": f"{acao}:000000abcdef"}
         assert len(botao["callback_data"].encode()) <= 64
 
@@ -171,7 +185,7 @@ def test_parcelas_no_mesmo_pdf_viram_boletos_separados(state, cfg):
     eb.executar("novos", cfg, FakeCaixa(email_de("besstecidos.com.br", pdf)), tg, state, brt(2027, 1, 5))
     assert ["20/01/2027" in tg.docs[0][3], "19/02/2027" in tg.docs[1][3]] == [True, True]
     assert [t for _, t in tg.msgs] == [f"<code>{l1}</code>", f"<code>{l2}</code>"]
-    assert len(eb.Estado.carregar(state).boletos) == 2
+    assert len(Estado.carregar(state).boletos) == 2
 
 
 @pytest.mark.parametrize("anteriores, valor, pct", [
@@ -181,31 +195,31 @@ def test_anomalia(estado, anteriores, valor, pct):
     for n, v in enumerate(anteriores, 1):
         boleto(estado, n, valor=v, venc=f"2026-1{n - 1}-20", recebido_em=f"2026-1{n - 1}-01")
     atual = boleto(estado, 99, valor=valor)
-    assert eb.calcular_anomalia(atual, estado, 25) == pct
+    assert calcular_anomalia(atual, estado, 25) == pct
     atual["anomalia_pct"] = pct
-    assert (f"⚠️ Valor {pct}% acima da média recente" in eb.legenda_boleto(atual)) is bool(pct)
+    assert (f"⚠️ Valor {pct}% acima da média recente" in tc.legenda_boleto(atual)) is bool(pct)
 
 
 def test_anomalia_ignora_bess_e_contas_suspeitas(estado):
     for n in (1, 2):
         boleto(estado, n, recebido_em=f"2026-1{n}-01", venc=f"2026-1{n}-20", avisos=["origem"])
         boleto(estado, n + 10, "bess", recebido_em=f"2026-1{n}-01")
-    assert eb.calcular_anomalia(boleto(estado, 98, valor=99999), estado, 25) is None
-    assert eb.calcular_anomalia(boleto(estado, 99, "bess", valor=99999), estado, 25) is None
+    assert calcular_anomalia(boleto(estado, 98, valor=99999), estado, 25) is None
+    assert calcular_anomalia(boleto(estado, 99, "bess", valor=99999), estado, 25) is None
 
 
 def test_legenda_com_todos_os_avisos_mantem_os_campos(estado):
-    b = boleto(estado, 1, "bess", avisos=list(eb.AVISOS), anomalia_pct=80)
-    legenda = eb.legenda_boleto(b)
-    assert eb.tamanho(re.sub(r"</?b>", "", legenda)) <= 1024
+    b = boleto(estado, 1, "bess", avisos=list(parsers.AVISOS), anomalia_pct=80)
+    legenda = tc.legenda_boleto(b)
+    assert parsers.tamanho(re.sub(r"</?b>", "", legenda)) <= 1024
     assert "Status:" in legenda and "Valor:" in legenda
 
 
 # --------------------------------------------------------------------- status
 
 
-def sincronizar(estado, cfg, tg, agora=brt(2027, 1, 18)):
-    eb.sincronizar(estado, cfg, tg, agora)
+def sincronizar(estado, cfg, tg, agora=None):
+    tc.sincronizar(estado, cfg, tg, agora or brt(2027, 1, 18))
 
 
 def test_clique_marca_desfaz_e_preserva_avisos(estado, cfg):
@@ -225,7 +239,7 @@ def test_offset_idempotente(estado, state, cfg):
     b = boleto(estado, 1)
     tg = FakeTelegram(updates=[clique(5, "p:000000000001"), {"update_id": 6, "message": {}}])
     sincronizar(estado, cfg, tg)
-    assert eb.Estado.carregar(state).offset == 7
+    assert Estado.carregar(state).offset == 7
     b["status"] = "pendente"
     sincronizar(estado, cfg, tg)
     assert b["status"] == "pendente" and len(tg.de("editMessageCaption")) == 1
@@ -261,7 +275,7 @@ def test_autorizacao(estado, cfg, chat, usuario, permitidos, aceita, evento):
 def test_erros_400_esperados_nao_interrompem(estado, cfg, metodo, texto):
     b = boleto(estado, 1)
     tg = FakeTelegram(updates=[clique(5, "p:000000000001")])
-    tg.erros[metodo] = eb.ErroEnvio(f"{metodo}: HTTP 400 {texto}", 400)
+    tg.erros[metodo] = tc.ErroEnvio(f"{metodo}: HTTP 400 {texto}", 400)
     sincronizar(estado, cfg, tg)
     assert b["status"] == "pago" and estado.offset == 6
     assert len(tg.de("editMessageCaption")) == 1
@@ -271,8 +285,8 @@ def test_erros_400_esperados_nao_interrompem(estado, cfg, metodo, texto):
 def test_falha_real_nao_avanca_o_offset(estado, cfg, codigo):
     b = boleto(estado, 1)
     tg = FakeTelegram(updates=[clique(5, "p:000000000001")])
-    tg.erros["editMessageCaption"] = eb.ErroEnvio("editMessageCaption: falhou", codigo)
-    with pytest.raises(eb.ErroEnvio):
+    tg.erros["editMessageCaption"] = tc.ErroEnvio("editMessageCaption: falhou", codigo)
+    with pytest.raises(tc.ErroEnvio):
         sincronizar(estado, cfg, tg)
     assert estado.offset is None
     tg.erros.clear()
@@ -298,16 +312,16 @@ def test_evento_malformado_nao_trava_os_seguintes(estado, cfg):
 def test_ultimos_nao_desfaz_pago_nem_reenvia_codigo(state, cfg):
     caixa = FakeCaixa(conta("cemig", "<c@x>", texto=gerar_arrecadacao()))
     eb.executar("novos", cfg, caixa, FakeTelegram(), state, brt(2027, 1, 18))
-    (id12, b), = eb.Estado.carregar(state).boletos.items()
+    (id12, b), = Estado.carregar(state).boletos.items()
     tg = FakeTelegram(updates=[clique(5, f"p:{id12}")])
     assert eb.executar("ultimos", cfg, caixa, tg, state, brt(2027, 1, 19)) == 0
-    novo = eb.Estado.carregar(state).boletos[id12]
+    novo = Estado.carregar(state).boletos[id12]
     assert (novo["status"], novo["pago_em"]) == ("pago", "2027-01-19")
     assert "✅ Pago em 19/01/2027" in tg.docs[0][3] and tg.msgs == []
     # Clicar na mensagem antiga atualiza as duas.
     antiga = b["telegram_message_id"]
     novo_id = novo["telegram_message_id"] = 555
-    e = eb.Estado.carregar(state)
+    e = Estado.carregar(state)
     e.boletos[id12]["telegram_message_id"] = novo_id
     tg = FakeTelegram(updates=[clique(6, f"d:{id12}", mensagem=antiga)])
     sincronizar(e, cfg, tg, brt(2027, 1, 19))
@@ -317,13 +331,13 @@ def test_ultimos_nao_desfaz_pago_nem_reenvia_codigo(state, cfg):
 def test_segundo_aviso_de_conta_paga_nao_volta_a_cobrar(state, cfg):
     linha = gerar_arrecadacao()
     caixa = FakeCaixa(conta("cemig", "<c1@x>", texto=linha), conta("cemig", "<c2@x>", texto=linha))
-    e = eb.Estado.carregar(state)
+    e = Estado.carregar(state)
     boleto(e, 1, status="pago", valor=12345)
     e.salvar()
     tg = FakeTelegram()
     eb.executar("novos", cfg, caixa, tg, state, brt(2027, 1, 18))
     assert all("✅ Pago" in d[3] for d in tg.docs) and tg.msgs == []
-    assert eb.montar_resumo(eb.Estado.carregar(state), "2027-01", "mae", False,
+    assert tc.montar_resumo(Estado.carregar(state), "2027-01", "mae", False,
                             date(2027, 1, 18)).count("Cemig") == 1
 
 
@@ -335,8 +349,8 @@ def test_resumo_separa_willian_e_mae(estado):
     boleto(estado, 2, "cemig", status="pago", valor=10000)
     boleto(estado, 3, "bess", valor=2050, venc="2027-01-10", rotulo_curto="4321")
     boleto(estado, 4, "bess", valor=7777, venc="2026-11-10", recebido_em="2026-11-01", status="pago")
-    w = eb.montar_resumo(estado, "2027-01", "willian", False, date(2027, 1, 17))
-    m = eb.montar_resumo(estado, "2027-01", "mae", False, date(2027, 1, 17))
+    w = tc.montar_resumo(estado, "2027-01", "willian", False, date(2027, 1, 17))
+    m = tc.montar_resumo(estado, "2027-01", "mae", False, date(2027, 1, 17))
     assert "Copasa" in w and "Copasa" not in m and "77,77" not in w
     assert "Total:</b> R$ 170,50" in w and "Falta pagar:</b> R$ 70,50" in w
     assert "Total:</b> R$ 120,50" in m and "Pago:</b> R$ 100,00" in m
@@ -361,15 +375,15 @@ def test_conta_suspeita_nao_esconde_a_que_falta(estado):
     falsa = boleto(estado, 3, "cemig", avisos=["origem"], chat_destino="willian")
     for visao in ("willian", "mae"):
         for foco in (False, True):
-            texto = eb.montar_resumo(estado, "2027-01", visao, foco, date(2027, 1, 20))
+            texto = tc.montar_resumo(estado, "2027-01", visao, foco, date(2027, 1, 20))
             assert "❓ Cemig — só chegou conta de origem não comprovada" in texto and "🎉" not in texto
     falsa["status"] = "pago"  # confirmada por quem paga
-    assert "🎉" in eb.montar_resumo(estado, "2027-01", "willian", True, date(2027, 1, 20))
+    assert "🎉" in tc.montar_resumo(estado, "2027-01", "willian", True, date(2027, 1, 20))
 
 
 def test_resumo_leva_atrasada_do_mes_anterior(estado):
     boleto(estado, 1, venc="2026-12-20", recebido_em="2026-12-01")
-    texto = eb.montar_resumo(estado, "2027-01", "mae", False, date(2027, 1, 17))
+    texto = tc.montar_resumo(estado, "2027-01", "mae", False, date(2027, 1, 17))
     assert "⚠️ Vencido" in texto and "❓ Cemig" in texto
 
 
@@ -377,10 +391,10 @@ def test_resumo_dia_20_pendencias_ou_tudo_pago(estado):
     for n, f in enumerate(("copasa", "algar", "cemig"), 1):
         boleto(estado, n, f, status="pago")
     for visao in ("willian", "mae"):
-        assert eb.montar_resumo(estado, "2027-01", visao, True, date(2027, 1, 20)).startswith(
+        assert tc.montar_resumo(estado, "2027-01", visao, True, date(2027, 1, 20)).startswith(
             "🎉 Tudo pago neste mês!")
     estado.boletos["000000000002"]["status"] = "pendente"
-    texto = eb.montar_resumo(estado, "2027-01", "willian", True, date(2027, 1, 20))
+    texto = tc.montar_resumo(estado, "2027-01", "willian", True, date(2027, 1, 20))
     assert "Algar" in texto and "Cemig" not in texto and "🎉" not in texto
 
 
@@ -420,18 +434,18 @@ def test_resumo_unico_quando_os_chats_sao_iguais(state, cfg):
 
 def test_sem_permissao_para_fixar_nao_quebra(state, cfg):
     tg = FakeTelegram()
-    tg.erros["pinChatMessage"] = eb.ErroEnvio("pinChatMessage: HTTP 400 not enough rights", 400)
+    tg.erros["pinChatMessage"] = tc.ErroEnvio("pinChatMessage: HTTP 400 not enough rights", 400)
     assert eb.executar("resumo", cfg, None, tg, state, brt(2027, 1, 3, 23)) == 0
     assert len(tg.msgs) == 2
     assert eb.executar("resumo", cfg, None, FakeTelegram(), state, brt(2027, 1, 3, 23)) == 0
-    assert eb.Estado.carregar(state).resumos["2027-01"]["enviados"] == []  # o do dia 17 ainda sai
+    assert Estado.carregar(state).resumos["2027-01"]["enviados"] == []  # o do dia 17 ainda sai
 
 
 def test_resumo_com_muitos_boletos_cabe_na_mensagem(estado):
     for n in range(1, 80):
         boleto(estado, n, "bess", rotulo_curto="123456789", avisos=["origem_bess"])
-    texto = eb.montar_resumo(estado, "2027-01", "willian", False, date(2027, 1, 17))
-    assert eb.tamanho(texto) <= 4096 and "… e mais 54" in texto
+    texto = tc.montar_resumo(estado, "2027-01", "willian", False, date(2027, 1, 17))
+    assert parsers.tamanho(texto) <= 4096 and "… e mais 54" in texto
 
 
 # ------------------------------------------------------------------ lembretes
@@ -443,7 +457,7 @@ def test_lembretes_de_vespera_e_dia_sem_repetir(estado):
     boleto(estado, 3, "copasa", venc=None)
     tg = FakeTelegram()
     for dia, hora in ((23, 9), (24, 2), (24, 8), (24, 14), (25, 8), (25, 20), (26, 8)):
-        eb.enviar_lembretes(estado, tg, brt(2027, 1, dia, hora))
+        tc.enviar_lembretes(estado, tg, brt(2027, 1, dia, hora))
     assert ["amanhã" in tg.msgs[0][1], "HOJE" in tg.msgs[1][1], len(tg.msgs)] == [True, True, 2]
     assert all(json.loads(d["reply_parameters"])["message_id"] == 1 for d in tg.de("sendMessage"))
 
@@ -455,12 +469,12 @@ def test_lembretes_de_vespera_e_dia_sem_repetir(estado):
     lambda h: [h], lambda h: {h: True}, lambda h: {"vistos": [h]}, lambda h: {"<id>": h}])
 def test_migracao_nao_reenvia(tmp_path, cfg, formato):
     state = tmp_path / "state.json"
-    state.write_text(json.dumps(formato(eb.hash_id("<c@x>"))))
+    state.write_text(json.dumps(formato(hash_id("<c@x>"))))
     tg = FakeTelegram()
     assert eb.executar("novos", cfg, FakeCaixa(conta("cemig", "<c@x>")), tg, state, brt(2027, 1, 18)) == 0
     assert tg.docs == []
     salvo = json.loads(state.read_text("utf-8"))
-    assert salvo["versao"] == 2 and salvo["vistos"] == [eb.hash_id("<c@x>")]
+    assert salvo["versao"] == 2 and salvo["vistos"] == [hash_id("<c@x>")]
 
 
 def test_state_corrompido_para_sem_sobrescrever(state, cfg):
@@ -473,9 +487,9 @@ def test_state_corrompido_para_sem_sobrescrever(state, cfg):
 def test_seed_preserva_status_e_contas_aguardando(state, cfg):
     caixa = FakeCaixa(conta("cemig", "<c@x>"), conta("algar", "<a@x>", venc="06/01/2027"))
     eb.executar("novos", cfg, caixa, FakeTelegram(), state, brt(2027, 1, 5))
-    antes = eb.Estado.carregar(state)
+    antes = Estado.carregar(state)
     eb.executar("seed", cfg, caixa, FakeTelegram(), state, brt(2027, 1, 5))
-    assert eb.Estado.carregar(state).boletos == antes.boletos
+    assert Estado.carregar(state).boletos == antes.boletos
     tg = FakeTelegram()
     eb.executar("novos", cfg, caixa, tg, state, brt(2027, 1, 18))
     assert len(tg.docs) == 1 and "Cemig" in tg.docs[0][3]  # a que aguardava não se perdeu
@@ -498,7 +512,7 @@ def test_state_nao_guarda_dados_proibidos(state, cfg):
                      "111.222", "11122233344", "Inventada", "@", "TOKEN", "000201", "<b>", "br.gov.bcb"):
         assert proibido not in texto
     for b in dados["boletos"].values():
-        assert set(b) == set(eb.CAMPOS_BOLETO)
+        assert set(b) == set(CAMPOS_BOLETO)
 
 
 def test_campos_desconhecidos_sao_descartados_ao_salvar(estado, state):

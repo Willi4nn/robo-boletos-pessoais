@@ -1,4 +1,11 @@
-import sys
-from pathlib import Path
+import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from parsers import Config
+
+SENHA = "senha-ficticia"
+
+
+@pytest.fixture
+def cfg():
+    return Config("eu@exemplo.com", "x", SENHA, "TOKEN-FICTICIO", "willian", "mae", "chat-xml",
+                  frozenset({"eu@exemplo.com"}))
