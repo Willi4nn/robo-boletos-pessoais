@@ -2,8 +2,9 @@ name: Enviar boletos
 
 on:
   schedule:
-    # 11:00 UTC = 08:00 em Brasília, dias 10 e 20
-    - cron: '0 11 10,20 * *'
+    # 11:00 UTC = 08:00 em Brasília, todo dia. O modo "agendado" envia a Bess na hora
+    # e segura Copasa, Algar e Cemig até o dia 17 (regra em enviar_boletos.py).
+    - cron: '0 11 * * *'
   workflow_dispatch:
     inputs:
       modo:
@@ -41,7 +42,7 @@ jobs:
         # Menor que o do job: se estourar, o passo seguinte ainda salva o state.json
         timeout-minutes: 10
         env:
-          MODO: ${{ inputs.modo || 'novos' }}
+          MODO: ${{ inputs.modo || 'agendado' }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           CEMIG_PDF_PASS: ${{ secrets.CEMIG_PDF_PASS }}

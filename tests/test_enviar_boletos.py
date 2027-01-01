@@ -564,3 +564,134 @@ def test_imap_somente_leitura_e_sem_unseen(monkeypatch, cfg):
     assert eb.Caixa(cfg).listar() == [("9", eb.hash_id("<velho@x>")), ("7", eb.hash_id("<novo@x>"))]
     assert comandos[0] == ('"BOLETOS"', True)
     assert "UNSEEN" not in str(comandos) and "BODY.PEEK" in str(comandos)
+
+
+# ----------------------------------------------------- vencimento e referência
+
+
+@pytest.mark.parametrize("texto, esperado", [
+    ("Vencimento: 17/01/2027", "17/01/2027"),
+    ("Data de Vencimento\n17/01/2027", "17/01/2027"),
+    ("Referente a  Vencimento  Valor a pagar\nDEZ/2026 17/01/2027 R$ 123,45", "17/01/2027"),
+    ("Emissão Vencimento\n20/12/2026 17/01/2027", "17/01/2027"),
+    ("Vencimento Emissão\n17/01/2027 20/12/2026", "17/01/2027"),
+    ("Emissão: 20/12/2026 Vencimento: 17/01/27", "17/01/2027"),
+    ("Referência\nVencimento\nValor\n12/2026\n17/01/2027\n123,45", "17/01/2027"),
+    ("Sua conta vence em 17 de janeiro de 2027", "17/01/2027"),
+    ("Válido até 17/01/2027", "17/01/2027"),
+    ("Vencimento 17/01/2027\nConta anterior vencimento 17/12/2026", "17/01/2027"),
+    ("Vencimento 17/01/2027\nMulta após o vencimento\n05/02/2027", "17/01/2027"),
+    # Sem certeza, não chuta:
+    ("Emissão 20/12/2026", None),
+    ("Emissão\nVencimento\n20/12/2026\n17/01/2027", None),
+    ("Vencimento\n20/12/2026 17/01/2027", None),
+    ("Vencimento 17/01/2027\nVencimento 18/01/2027", None),
+    ("Vencimento\nProtocolo de 05/12/2026", None),
+    ("Vencimento 31/02/2027", None),
+])
+def test_extrair_vencimento(texto, esperado):
+    assert eb.extrair_vencimento(texto) == esperado
+
+
+@pytest.mark.parametrize("texto, esperado", [
+    ("Referência: 12/2026", "12/2026"),
+    ("Mês de referência\nDezembro/2026", "12/2026"),
+    ("Mês/Ano: DEZ/26", "12/2026"),
+    ("Referente a março de 2026", "03/2026"),
+    ("Referente a  Vencimento\nDEZ/2026 17/01/2027", "12/2026"),
+    ("Vencimento 17/01/2027", None),
+    ("Referência: 01/12/2026 a 31/12/2026", None),
+    ("Referência 12/2026\nReferência 11/2026", None),
+    ("Emitida em 12/2026", None),
+])
+def test_extrair_referencia(texto, esperado):
+    assert eb.extrair_referencia(texto) == esperado
+
+
+@pytest.mark.parametrize("nome, dominio", [
+    ("COPASA", "copasa.com.br"), ("ALGAR", "algar.com.br"), ("CEMIG", "cemig.com.br")])
+def test_legenda_mostra_referencia_e_vencimento(cfg, nome, dominio):
+    for extra, ref, venc in (("Referência: 12/2026\nVencimento: 17/01/2027", "12/2026", "17/01/2027"),
+                             ("sem datas", "não identificado", "não identificado")):
+        tg = FakeTelegram()
+        eb.enviar(eb.preparar(email_de(dominio, gerar_pdf(f"{nome}\n{extra}")), cfg), cfg, tg)
+        assert f"<b>Referência:</b> {ref}\n<b>Vencimento:</b> {venc}\n" in tg.docs[0][3]
+
+
+def test_legenda_da_bess_usa_a_linha_digitavel(cfg):
+    pdf = gerar_pdf("BESS TECIDOS\nVencimento 01/01/2030\n" + formatar(gerar_boleto()))
+    tg = FakeTelegram()
+    eb.enviar(eb.preparar(email_de("besstecidos.com.br", pdf), cfg), cfg, tg)
+    legenda = tg.docs[0][3]
+    assert "<b>Referência:</b> não identificado\n<b>Vencimento:</b> 28/03/2026\n" in legenda
+    assert "R$ 150,75" in legenda
+
+
+def com_corpo(nome, dominio, corpo_html, texto_pdf=""):
+    m = EmailMessage()
+    m["Authentication-Results"] = f"mx.google.com; dkim=pass header.i=@{dominio}"
+    m["From"], m["Message-ID"] = f"x@{dominio}", "<corpo@x>"
+    m.set_content(corpo_html, subtype="html")
+    m.add_attachment(gerar_pdf(f"{nome}\n{texto_pdf}"), maintype="application",
+                     subtype="pdf", filename="c.pdf")
+    return eb.email.message_from_bytes(m.as_bytes())
+
+
+def test_corpo_do_email_so_completa_a_copasa(cfg):
+    corpo = ("<style>p{}</style><table><tr><td>Refer&ecirc;ncia</td><td><b>12/2026</b></td></tr>"
+             "<tr><td>Vencimento:</td><td>17/01/2027</td></tr></table>")
+    doc, = eb.preparar(com_corpo("COPASA", "copasa.com.br", corpo), cfg).docs
+    assert (doc.referencia, doc.vencimento) == ("12/2026 (do e-mail)", "17/01/2027 (do e-mail)")
+    doc, = eb.preparar(com_corpo("COPASA", "copasa.com.br", corpo, "Vencimento 20/01/2027"), cfg).docs
+    assert doc.vencimento == "20/01/2027"  # o PDF tem prioridade
+    doc, = eb.preparar(com_corpo("ALGAR", "algar.com.br", corpo), cfg).docs
+    assert (doc.referencia, doc.vencimento) == (None, None)
+
+
+# ---------------------------------------------------------------- agendamento
+
+
+def caixa_mista():
+    return FakeCaixa(
+        email_de("copasa.com.br", gerar_pdf("COPASA"), mid="<copasa@x>"),
+        email_de("algar.com.br", gerar_pdf("ALGAR"), mid="<algar@x>"),
+        email_de("cemig.com.br", gerar_pdf("CEMIG", senha="outra"), mid="<cemig-falha@x>"),
+        email_de("besstecidos.com.br", gerar_pdf("BESS TECIDOS\n" + formatar(gerar_boleto())),
+                 mid="<bess@x>"))
+
+
+def test_agendado_bess_imediato_e_mensais_no_dia_17(tmp_path, cfg):
+    state, caixa = tmp_path / "state.json", caixa_mista()
+    state.write_text("[]")
+
+    tg = FakeTelegram()
+    assert eb.executar("agendado", cfg, caixa, tg, state, date(2027, 1, 16)) == 0
+    assert len(tg.docs) == 1 and "Bess" in tg.docs[0][3]
+    assert json.loads(state.read_text()) == [eb.hash_id("<bess@x>")]  # mensais seguem pendentes
+
+    tg = FakeTelegram()
+    assert eb.executar("agendado", cfg, caixa, tg, state, date(2027, 1, 17)) == 1  # senha errada
+    assert len(tg.docs) == 2 and not any("Bess" in d[3] for d in tg.docs)
+    assert sum("Falha em anexos" in t for _, t in tg.msgs) == 1
+
+    tg = FakeTelegram()
+    assert eb.executar("agendado", cfg, caixa, tg, state, date(2027, 1, 18)) == 0
+    assert tg.docs == [] and tg.msgs == []
+
+
+def test_novos_manual_ignora_a_regra_do_dia_17(tmp_path, cfg):
+    state, tg = tmp_path / "state.json", FakeTelegram()
+    state.write_text("[]")
+    eb.executar("novos", cfg, caixa_mista(), tg, state, date(2027, 1, 5))
+    assert len(tg.docs) == 3
+
+
+def test_agendado_sem_state_nao_envia_historico(tmp_path, cfg):
+    tg = FakeTelegram()
+    assert eb.executar("agendado", cfg, caixa_mista(), tg, tmp_path / "s.json", date(2027, 1, 17)) == 1
+    assert tg.docs == []
+
+
+def test_workflow_usa_cron_diario_e_modo_agendado():
+    yml = (eb.STATE.parent / ".github/workflows/enviar-boletos.yml").read_text("utf-8")
+    assert "cron: '0 11 * * *'" in yml and "inputs.modo || 'agendado'" in yml

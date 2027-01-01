@@ -1,6 +1,9 @@
 """Lê boletos na label BOLETOS do Gmail e envia ao Telegram.
 
-Uso: python enviar_boletos.py [novos|ultimos|seed]
+Uso: python enviar_boletos.py [novos|ultimos|seed|agendado]
+
+"agendado" é o modo do cron diário: igual a "novos", mas as contas mensais
+(Copasa, Algar e Cemig) só saem no dia 17; Bess e avisos saem na hora.
 
 Variáveis de ambiente obrigatórias:
   GMAIL_USER, GMAIL_APP_PASSWORD, CEMIG_PDF_PASS, TELEGRAM_BOT_TOKEN
@@ -36,7 +39,7 @@ import time
 import unicodedata
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from email.header import decode_header, make_header
 from pathlib import Path
 
@@ -46,7 +49,9 @@ import requests
 
 LABEL = "BOLETOS"
 STATE = Path(__file__).with_name("state.json")
-MODOS = ("novos", "ultimos", "seed")
+MODOS = ("novos", "ultimos", "seed", "agendado")
+DIA_MENSAL = 17
+BRASILIA = timezone(timedelta(hours=-3))  # sem horário de verão desde 2019
 LIMITE_ULTIMOS = 40  # quantos e-mails recentes o modo "ultimos" examina
 
 # Também "BESS COMERCIO DE TECIDOS" e "BESS COM. DE TECIDOS"; aplicado ao texto normalizado.
@@ -485,6 +490,8 @@ class Doc:
     campos: list[tuple[str, str, int]] = field(default_factory=list, repr=False)
     codigos: list[str] = field(default_factory=list, repr=False)
     avisos: list[str] = field(default_factory=list)
+    referencia: str | None = None  # MM/AAAA
+    vencimento: str | None = None
     destino: str = "willian"  # só vai para "mae" o que é dela E teve a origem comprovada
 
 
@@ -495,6 +502,104 @@ ORDEM = {tipo: i for i, tipo in enumerate((*PAGAVEIS, "danfe", "outro", "xml"))}
 def normalizar(texto: str) -> str:
     sem_acento = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode()
     return " ".join(sem_acento.upper().split())
+
+
+_MESES = ("JAN(?:EIRO)?", "FEV(?:EREIRO)?", "MAR(?:CO)?", "ABR(?:IL)?", "MAIO?", "JUN(?:HO)?",
+          "JUL(?:HO)?", "AGO(?:STO)?", "SET(?:EMBRO)?", "OUT(?:UBRO)?", "NOV(?:EMBRO)?",
+          "DEZ(?:EMBRO)?")
+_NOME_MES = "|".join(_MESES)
+RE_DATA = re.compile(
+    rf"(?<![\d/.-])(\d{{1,2}})(?:([/.-])(\d{{1,2}})\2(20\d\d)|/(\d{{1,2}})/(\d\d)"
+    rf"|O? DE ({_NOME_MES}) DE (20\d\d))(?![\d/])", re.ASCII)
+RE_MES_ANO = re.compile(
+    rf"(?<![\d/.-])(?<!\d DE )(?:(0?[1-9]|1[0-2]) ?/ ?(20\d\d)"
+    rf"|\b({_NOME_MES})(?: ?[/-] ?(20\d\d|\d\d)| (?:DE )?(20\d\d)))(?![\d/])", re.ASCII)
+
+RE_VENCIMENTO = re.compile(r"\b(?:VENCIMENTO|VENCTO|VENC|VENCE (?:EM|DIA))\b")
+RE_VALIDADE = re.compile(r"\b(?:DATA DE VALIDADE|VALID[AO] ATE|PAG(?:AR|UE|AVEL) ATE)\b")
+RE_REFERENCIA = re.compile(r"\b(?:REFERENCIA|REFERENTE|REF|MES ?/ ?ANO|COMPETENCIA)\b")
+# Rótulos de outras datas, que podem dividir a linha com o vencimento.
+RE_OUTRAS_DATAS = re.compile(
+    r"\b(?:EMISSAO|LEITURA|APRESENTACAO|CORTE|PROCESSAMENTO|DATA D[EO] (?:PAGAMENTO|DOCUMENTO))\b")
+RE_NADA = re.compile(r"(?!)")
+RE_FRASE_VENCIMENTO = re.compile(
+    r"\b(?:APOS|ATE|ANTES|DEPOIS|PARTIR) (?:[OA] |D[OAE] )?(?:DATA D[EO] )?VENCIMENTO\b")
+RE_CONTA_ANTIGA = re.compile(r"\b(?:ANTERIOR(?:ES)?|EM ABERTO|EM ATRASO|VENCID[AO]S?)\b")
+
+
+def _numero_mes(nome: str) -> int:
+    return next(i for i, m in enumerate(_MESES, 1) if re.fullmatch(m, nome))
+
+
+def _datas(linha: str) -> list[tuple[int, str]]:
+    achadas = []
+    for m in RE_DATA.finditer(linha):
+        dia, _, mes, ano, mes_curto, ano_curto, nome, ano_extenso = m.groups()
+        try:
+            d = date(int(ano or ano_extenso or "20" + ano_curto),
+                     _numero_mes(nome) if nome else int(mes or mes_curto), int(dia))
+        except ValueError:
+            continue
+        achadas.append((m.start(), f"{d:%d/%m/%Y}"))
+    return achadas
+
+
+def _meses_ano(linha: str) -> list[tuple[int, str]]:
+    achados = []
+    for m in RE_MES_ANO.finditer(linha):
+        mes, ano, nome, ano_nome, ano_de = m.groups()
+        numero = int(mes) if mes else _numero_mes(nome)
+        ano = ano or ano_nome or ano_de
+        achados.append((m.start(), f"{numero:02d}/{ano if len(ano) == 4 else '20' + ano}"))
+    return achados
+
+
+def _so_valores(linha: str) -> bool:
+    return not re.search(r"[A-Z]{3,}", RE_MES_ANO.sub("", RE_DATA.sub("", linha)))
+
+
+def _valor_rotulado(linhas: list[str], rotulo, ler, outros) -> str | None:
+    """Valor ao lado do rótulo ou logo abaixo dele; None se faltar ou houver conflito.
+
+    Abaixo do rótulo só vale uma linha formada por valores. Se o cabeçalho tiver
+    vários rótulos de data, a quantidade de datas precisa bater, para casar por posição.
+    """
+    achados = set()
+    for i, linha in enumerate(linhas):
+        for m in rotulo.finditer(linha):
+            resto = linha[m.end():]
+            if valores := ler(resto):
+                pos, valor = valores[0]
+                if pos <= 60 and not outros.search(resto[:pos]):
+                    achados.add(valor)
+                continue
+            if ler(linha) or (i and outros.search(linhas[i - 1]) and not ler(linhas[i - 1])):
+                continue
+            posicao = len(outros.findall(linha[:m.start()]))
+            total = len(outros.findall(linha)) + 1
+            for abaixo in linhas[i + 1:i + 5]:
+                if valores := ler(abaixo):
+                    if len(valores) == total and _so_valores(abaixo):
+                        achados.add(valores[posicao][1])
+                    break
+                if outros.search(abaixo):
+                    break
+    return achados.pop() if len(achados) == 1 else None
+
+
+def extrair_vencimento(texto: str) -> str | None:
+    linhas = [RE_FRASE_VENCIMENTO.sub("", n) for l in texto.splitlines()
+              if (n := normalizar(l)) and not RE_CONTA_ANTIGA.search(n)]
+    if any(_datas(l) for l in linhas) and any(RE_VENCIMENTO.search(l) for l in linhas):
+        return _valor_rotulado(linhas, RE_VENCIMENTO, _datas, RE_OUTRAS_DATAS)
+    return _valor_rotulado(linhas, RE_VALIDADE, _datas, RE_OUTRAS_DATAS)
+
+
+def extrair_referencia(texto: str) -> str | None:
+    """Mês de referência (MM/AAAA), só quando o texto o declara."""
+    linhas = [n for l in texto.splitlines()
+              if (n := normalizar(l)) and not RE_CONTA_ANTIGA.search(n)]
+    return _valor_rotulado(linhas, RE_REFERENCIA, _meses_ano, RE_NADA)
 
 
 def reais(valor: str | None) -> str | None:
@@ -573,7 +678,8 @@ def identificar_concessionaria(texto: str, auth: Auth, cfg: Config) -> Concessio
 
 def doc_concessionaria(c: Concessionaria, dados: bytes, nome: str, texto: str,
                        oficial: bool) -> Doc:
-    doc = Doc(c.tipo, c.titulo, nome, dados)
+    doc = Doc(c.tipo, c.titulo, nome, dados, referencia=extrair_referencia(texto),
+              vencimento=extrair_vencimento(texto))
     if oficial:
         doc.destino = c.destino
     else:
@@ -598,7 +704,8 @@ def doc_concessionaria(c: Concessionaria, dados: bytes, nome: str, texto: str,
 
 
 def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date, oficial: bool) -> Doc:
-    doc = Doc("boleto", "🧾 Boleto Bess Tecidos", nome, dados)
+    doc = Doc("boleto", "🧾 Boleto Bess Tecidos", nome, dados,
+              referencia=extrair_referencia(texto), vencimento=extrair_vencimento(texto))
     linhas = extrair_boletos(texto, referencia)
     boas = [l for l in linhas if l.conta_bess]
     if len(boas) < len(linhas) or not linhas:
@@ -609,9 +716,16 @@ def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date, oficial: b
         doc.titulo = "🧾 Boleto NÃO conferido"
         return doc
     doc.campos.append(("Conta", "Itaú 4459 / 03755-4 ✔", 40))
-    for l in boas:
-        quando = f"{l.vencimento:%d/%m/%Y}" if l.vencimento else "sem data"
-        doc.campos.append(("Vencimento", f"{quando}, {reais(l.valor) or 'sem valor'}", 60))
+    # O fator de vencimento da linha digitável é mais seguro que o texto do PDF.
+    if len(boas) == 1:
+        if boas[0].vencimento:
+            doc.vencimento = f"{boas[0].vencimento:%d/%m/%Y}"
+        if boas[0].valor:
+            doc.campos.append(("Valor", reais(boas[0].valor), 30))
+    else:
+        doc.vencimento = "; ".join(
+            (f"{l.vencimento:%d/%m/%Y}" if l.vencimento else "sem data")
+            + f" ({reais(l.valor) or 'sem valor'})" for l in boas)
     # A linha digitável contém a conta conferida; o Pix não, então depende do remetente.
     pix = _pix_conferido(doc, texto, ("BESS",))
     if pix and not oficial:
@@ -704,6 +818,41 @@ def nome_seguro(nome: str, extensao: str) -> str:
     return base[:60] + extensao
 
 
+def corpo_do_email(msg) -> str:
+    """Texto do corpo (sem anexos), com o HTML convertido em linhas."""
+    textos = []
+    for parte in msg.walk():
+        if parte.get_content_maintype() != "text" or parte.get_filename():
+            continue
+        bruto = (parte.get_payload(decode=True) or b"")[:300_000]
+        try:
+            texto = bruto.decode(parte.get_content_charset() or "utf-8", "replace")
+        except LookupError:
+            texto = bruto.decode("utf-8", "replace")
+        if parte.get_content_subtype() == "html":
+            texto = " ".join(texto.split())
+            texto = re.sub(r"(?i)<(script|style)\b.*?</\1>", " ", texto)
+            texto = re.sub(r"(?i)</?(?:b|strong|span|font|a|i|em|u)\b[^<>]*>", " ", texto)
+            texto = html.unescape(re.sub(r"<[^<>]*>", "\n", texto))
+        textos.append(texto)
+    return "\n".join(textos)
+
+
+def completar_copasa(docs: list[Doc], msg) -> None:
+    """Busca no corpo do e-mail o que faltou no PDF da Copasa."""
+    contas = [d for d in docs if d.tipo == "copasa"]
+    if len(contas) != 1:  # com duas contas, não dá para saber de qual o corpo fala
+        return
+    doc = contas[0]
+    if doc.referencia and doc.vencimento:
+        return
+    corpo = corpo_do_email(msg)
+    if not doc.referencia and (valor := extrair_referencia(corpo)):
+        doc.referencia = f"{valor} (do e-mail)"
+    if not doc.vencimento and (valor := extrair_vencimento(corpo)):
+        doc.vencimento = f"{valor} (do e-mail)"
+
+
 @dataclass
 class Preparado:
     assunto: str
@@ -744,6 +893,7 @@ def preparar(msg, cfg: Config, hoje: date | None = None) -> Preparado:
                 docs.append(doc)
             elif cfg.chat_xml:
                 falhas.append(f"{cortar(nome, 60)}: XML não é NF-e da Bess Tecidos; não enviado")
+    completar_copasa(docs, msg)
     docs.sort(key=lambda d: ORDEM[d.tipo])
     return Preparado(decodificar(msg["Subject"]), auth, docs, falhas)
 
@@ -854,7 +1004,7 @@ class Telegram:
 # ----------------------------------------------------------------------- fluxo
 
 
-def enviar(p: Preparado, cfg: Config, tg) -> bool:
+def enviar(p: Preparado, cfg: Config, tg, definitivo: bool = False) -> bool:
     """Envia os documentos. Devolve True se o e-mail pode ser marcado como visto.
 
     Cada documento vai para o chat do seu destino; avisos sobre o e-mail, para o
@@ -872,12 +1022,18 @@ def enviar(p: Preparado, cfg: Config, tg) -> bool:
                     p.falhas.append(f"XML não enviado ({e})")
             continue
         chat = cfg.chat(doc.destino)
+        datas = [("Referência", doc.referencia or "não identificado", 40),
+                 ("Vencimento", doc.vencimento or "não identificado", 200)
+                 ] if doc.tipo in PAGAVEIS else []
         tg.documento(chat, doc.nome, doc.dados,
-                     montar_legenda(doc.titulo, doc.campos + origem, doc.avisos))
+                     montar_legenda(doc.titulo, datas + doc.campos + origem, doc.avisos))
         enviados += 1
         for codigo in doc.codigos:
             tg.codigo(chat, codigo)
     if p.falhas:
+        if not enviados and not definitivo:
+            p.falhas.append("Vou tentar de novo nas próximas execuções; para parar, "
+                            f"tire o e-mail da label {LABEL}.")
         tg.mensagem(cfg.chat_willian, montar_legenda("🚨 Falha em anexos do e-mail", origem, p.falhas))
     elif not p.docs:
         tg.mensagem(cfg.chat_willian, montar_legenda(
@@ -885,9 +1041,21 @@ def enviar(p: Preparado, cfg: Config, tg) -> bool:
     return enviados > 0 or not p.falhas
 
 
-def executar(modo: str, cfg: Config, caixa, tg, caminho: Path = STATE) -> int:
+def espera_dia_mensal(p: Preparado, cfg: Config) -> bool:
+    """Conta mensal, pelo documento ou, se ele não foi reconhecido, pelo remetente."""
+    tipos = {d.tipo for d in p.docs}
+    if tipos & {"boleto", "danfe", "xml"}:  # Bess é imediato, mesmo junto de outra conta
+        return False
+    return any(c.tipo in tipos or any(mesmo_dominio(p.auth.dominio, d) for d in cfg.dominios(c))
+               for c in CONCESSIONARIAS)
+
+
+def executar(modo: str, cfg: Config, caixa, tg, caminho: Path = STATE,
+             hoje: date | None = None) -> int:
+    hoje = hoje or datetime.now(BRASILIA).date()
+    so_imediatos = modo == "agendado" and hoje.day != DIA_MENSAL
     vistos = carregar_state(caminho)
-    if modo == "novos" and vistos is None:
+    if modo in ("novos", "agendado") and vistos is None:
         print("state.json não existe. Rode o modo 'seed' uma vez, para não enviar "
               "todos os boletos antigos.", file=sys.stderr)
         return 1
@@ -899,9 +1067,9 @@ def executar(modo: str, cfg: Config, caixa, tg, caminho: Path = STATE) -> int:
         print(f"seed: {len(hashes)} e-mail(s) marcados como vistos.")
         return 0
 
-    erros = enviados = 0
+    erros = enviados = aguardando = 0
     faltam = set(PAGAVEIS)  # só para o modo "ultimos"
-    fila = mensagens if modo == "novos" else mensagens[::-1][:LIMITE_ULTIMOS]
+    fila = mensagens[::-1][:LIMITE_ULTIMOS] if modo == "ultimos" else mensagens
     processados: set[str] = set()
     for uid, h in fila:
         if modo == "ultimos" and not faltam:
@@ -910,7 +1078,7 @@ def executar(modo: str, cfg: Config, caixa, tg, caminho: Path = STATE) -> int:
             print(f"uid {uid}: sem Message-ID, ignorado.", file=sys.stderr)
             erros += 1
             continue
-        if h in processados or (modo == "novos" and h in vistos):
+        if h in processados or (modo != "ultimos" and h in vistos):
             continue
         processados.add(h)
         try:
@@ -926,13 +1094,16 @@ def executar(modo: str, cfg: Config, caixa, tg, caminho: Path = STATE) -> int:
                               avaliar_autenticacao(msg, cfg.encaminhadores), [],
                               ["A leitura dos anexos travou. Este e-mail não será tentado "
                                "de novo; abra-o no Gmail."])
+            elif so_imediatos and espera_dia_mensal(p, cfg):
+                aguardando += 1
+                continue
             if modo == "ultimos":
                 tipos = faltam & {d.tipo for d in p.docs}
                 if not tipos:
                     continue
                 faltam -= tipos
             # Avisado no Telegram, o e-mail que trava sai da fila para não bloquear os demais.
-            marcar = enviar(p, cfg, tg) or travou
+            marcar = enviar(p, cfg, tg, definitivo=travou) or travou
         except ErroEnvio as e:
             print(f"{h[:8]}: {e}", file=sys.stderr)
             erros += 1
@@ -950,6 +1121,8 @@ def executar(modo: str, cfg: Config, caixa, tg, caminho: Path = STATE) -> int:
         print(f"{h[:8]}: {', '.join(d.tipo for d in p.docs) or 'sem documentos'}")
     if modo == "ultimos" and faltam:
         print("ultimos: não encontrado: " + ", ".join(sorted(faltam)))
+    if aguardando:
+        print(f"{aguardando} e-mail(s) de contas mensais aguardando o dia {DIA_MENSAL}.")
     print(f"{modo}: {enviados} e-mail(s) processados, {erros} com erro.")
     return 1 if erros else 0
 
