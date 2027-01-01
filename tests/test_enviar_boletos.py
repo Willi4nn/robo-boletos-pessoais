@@ -4,8 +4,10 @@ import html
 import io
 import json
 import re
-from datetime import date
+import tempfile
+from datetime import date, datetime
 from email.message import EmailMessage
+from pathlib import Path
 
 import pikepdf
 import pytest
@@ -14,6 +16,13 @@ import enviar_boletos as eb
 
 SENHA = "senha-ficticia"
 HOJE = date(2026, 3, 1)
+
+
+def brt(ano, mes, dia, hora=9):
+    return datetime(ano, mes, dia, hora, 15, tzinfo=eb.FUSO)
+
+
+DIA_17 = brt(2026, 3, 17)
 
 
 # ------------------------------------------------------------------- geradores
@@ -79,12 +88,13 @@ AR_OK = ("mx.google.com; dkim=pass header.i=@cemig.com.br header.s=s1 header.b=\
 
 
 def gerar_email(anexos=(), de="Conta <conta@cemig.com.br>", ar=AR_OK, mid="<a@exemplo.com>",
-                assunto="Sua fatura"):
+                assunto="Sua fatura",
+                data="Sun, 01 Mar 2026 10:00:00 -0300"):
     m = EmailMessage()
     if ar:
         m["Authentication-Results"] = ar
     m["From"], m["Subject"], m["Message-ID"] = de, assunto, mid
-    m["Date"] = "Sun, 01 Mar 2026 10:00:00 -0300"
+    m["Date"] = data
     m.set_content("corpo")
     for nome, dados in anexos:
         m.add_attachment(dados, maintype="application", subtype="octet-stream", filename=nome)
@@ -97,19 +107,39 @@ def cfg():
                      frozenset({"eu@exemplo.com"}))
 
 
-class FakeTelegram:
-    def __init__(self, falhar=False):
-        self.docs, self.msgs, self.falhar = [], [], falhar
+class FakeTelegram(eb.Telegram):
+    """Telegram de verdade até a chamada HTTP, que é registrada em vez de enviada."""
 
-    def documento(self, chat, nome, dados, legenda):
-        if self.falhar:
-            raise eb.ErroEnvio("sendDocument: HTTP 500")
-        self.docs.append((chat, nome, dados, legenda))
+    def __init__(self, falhar=False, updates=()):
+        self.silencioso, self.falhar, self.updates = False, falhar, list(updates)
+        self.docs, self.msgs, self.chamadas = [], [], []
+        self.erros = {}  # método -> ErroEnvio
+        self.proximo_id = 100
 
-    def mensagem(self, chat, texto):
-        self.msgs.append((chat, texto))
+    def _post(self, metodo, dados, arquivo=None):
+        if self.falhar and metodo.startswith("send"):
+            raise eb.ErroEnvio(f"{metodo}: HTTP 500", 500)
+        self.chamadas.append((metodo, dados))
+        if metodo in self.erros:
+            raise self.erros[metodo]
+        if metodo == "getUpdates":
+            return [u for u in self.updates if u["update_id"] >= dados.get("offset", 0)]
+        if metodo == "sendDocument":
+            self.docs.append((dados["chat_id"], *arquivo, dados["caption"]))
+        elif metodo == "sendMessage":
+            self.msgs.append((dados["chat_id"], dados["text"]))
+        else:
+            return True
+        self.proximo_id += 1
+        return {"message_id": self.proximo_id}
 
-    codigo = eb.Telegram.codigo
+    def de(self, metodo):
+        return [d for m, d in self.chamadas if m == metodo]
+
+
+def enviar(p, cfg, tg, agora=DIA_17):
+    estado = eb.Estado(Path(tempfile.mkdtemp()) / "state.json")
+    return eb.processar_email(p, "a" * 64, estado, cfg, tg, agora)
 
 
 class FakeCaixa:
@@ -265,7 +295,7 @@ def test_senha_errada_vira_falha(cfg):
     p = eb.preparar(gerar_email([("conta.pdf", gerar_pdf("CEMIG", senha="outra"))]), cfg)
     assert p.docs == [] and "senha" in p.falhas[0]
     tg = FakeTelegram()
-    assert eb.enviar(p, cfg, tg) is False
+    assert enviar(p, cfg, tg) is False
     assert [c for c, _ in tg.msgs] == ["willian"]
 
 
@@ -297,7 +327,7 @@ def test_bess_separa_danfe_boleto_e_xml(cfg):
     assert [len(pikepdf.open(io.BytesIO(d.dados)).pages) for d in p.docs[:2]] == [1, 2]
     assert p.docs[0].codigos == [boleto]
     tg = FakeTelegram()
-    assert eb.enviar(p, cfg, tg)
+    assert enviar(p, cfg, tg)
     assert [d[0] for d in tg.docs] == ["mae", "mae", "chat-xml"]
     assert tg.msgs == [("mae", f"<code>{boleto}</code>")]
 
@@ -370,11 +400,14 @@ def test_concessionarias_e_destinos(cfg, tipo, dominio, recebedor, segmento, cha
     assert [d.tipo for d in p.docs] == [tipo]
     assert p.docs[0].codigos == [pix, re.sub(r"\D", "", linha)] and not p.docs[0].avisos
     tg = FakeTelegram()
-    assert eb.enviar(p, cfg, tg)
+    assert enviar(p, cfg, tg)
     assert {d[0] for d in tg.docs} | {m[0] for m in tg.msgs} == {chat}
     # O mesmo PDF vindo de outro domínio não leva códigos.
     falso, = eb.preparar(email_de("golpe.example", pdf), cfg).docs
-    assert (falso.codigos, falso.destino) == ([], "willian") and "NÃO conferida" in falso.titulo
+    assert (falso.codigos, falso.destino) == ([], "willian")
+    tg = FakeTelegram()
+    enviar(eb.preparar(email_de("golpe.example", pdf), cfg), cfg, tg)
+    assert tg.docs[0][0] == "willian" and "NÃO conferida" in tg.docs[0][3] and tg.msgs == []
 
 
 @pytest.mark.parametrize("tipo", ["copasa", "algar"])
@@ -419,7 +452,7 @@ def test_pix_da_bess_com_dominio_padrao(cfg):
                                    "Loja Ficticia\n" + formatar(gerar_boleto(conta="999997"))])
 def test_nao_identificado_vai_para_willian(cfg, texto):
     tg = FakeTelegram()
-    eb.enviar(eb.preparar(gerar_email([("x.pdf", gerar_pdf(texto))]), cfg), cfg, tg)
+    enviar(eb.preparar(gerar_email([("x.pdf", gerar_pdf(texto))]), cfg), cfg, tg)
     assert [d[0] for d in tg.docs] == ["willian"] and tg.msgs == []
 
 
@@ -427,7 +460,7 @@ def test_xml_ignorado_sem_chat_xml(cfg):
     cfg.chat_xml = None
     p = eb.preparar(gerar_email([("n.xml", gerar_xml())]), cfg)
     tg = FakeTelegram()
-    assert eb.enviar(p, cfg, tg)
+    assert enviar(p, cfg, tg)
     assert tg.docs == [] and tg.msgs == []
 
 
@@ -459,7 +492,7 @@ def test_legenda_corta_antes_do_html():
 def test_codigo_isolado_preserva_espacos(monkeypatch, cfg):
     enviados = []
     tg = eb.Telegram(cfg)
-    monkeypatch.setattr(tg, "_post", lambda metodo, dados, arquivo=None: enviados.append(dados))
+    monkeypatch.setattr(tg, "_post", lambda metodo, dados, arquivo=None: enviados.append(dados) or {"message_id": 1})
     payload = gerar_pix("CEMIG  A & B")
     tg.codigo("chat", payload)
     texto = enviados[0]["text"]
@@ -482,15 +515,15 @@ def email_cemig(mid, **kw):
     return gerar_email([("c.pdf", gerar_pdf("CEMIG\n" + gerar_pix(), senha=SENHA))], mid=mid, **kw)
 
 
-def test_novos_deduplica_e_state_so_tem_hashes(tmp_path, cfg):
+def test_novos_deduplica(tmp_path, cfg):
     state = tmp_path / "state.json"
     state.write_text("[]")
     caixa, tg = FakeCaixa(email_cemig("<1@x>"), email_cemig("<1@x>"), email_cemig("<2@x>")), FakeTelegram()
-    assert eb.executar("novos", cfg, caixa, tg, state) == 0
-    assert eb.executar("novos", cfg, caixa, tg, state) == 0
+    assert eb.executar("novos", cfg, caixa, tg, state, DIA_17) == 0
+    assert eb.executar("novos", cfg, caixa, tg, state, DIA_17) == 0
     assert len(tg.docs) == 2
-    salvo = json.loads(state.read_text())
-    assert salvo == sorted([eb.hash_id("<1@x>"), eb.hash_id("<2@x>")])
+    assert json.loads(state.read_text("utf-8"))["vistos"] == sorted(
+        [eb.hash_id("<1@x>"), eb.hash_id("<2@x>")])
 
 
 def test_email_que_trava_e_avisado_e_nao_bloqueia_a_fila(tmp_path, cfg, monkeypatch):
@@ -500,45 +533,58 @@ def test_email_que_trava_e_avisado_e_nao_bloqueia_a_fila(tmp_path, cfg, monkeypa
     monkeypatch.setattr(eb, "preparar_isolado", lambda m, c: original(
         m, c, 0 if m["Message-ID"] == "<trava@x>" else 60))
     caixa = FakeCaixa(email_cemig("<trava@x>"), email_cemig("<bom@x>"))
-    assert eb.executar("novos", cfg, caixa, tg, state) == 1
-    assert len(tg.docs) == 1 and any("travou" in t for _, t in tg.msgs)
-    assert eb.executar("novos", cfg, caixa, tg, state) == 0
-    assert len(tg.docs) == 1
+    for _ in range(2):
+        assert eb.executar("novos", cfg, caixa, tg, state, DIA_17) == 0
+    assert len(tg.docs) == 1 and sum("travou" in t for _, t in tg.msgs) == 1
 
 
 def test_falha_no_telegram_nao_marca_como_visto(tmp_path, cfg):
-    state = tmp_path / "state.json"
+    state, caixa = tmp_path / "state.json", FakeCaixa(email_cemig("<1@x>"))
     state.write_text("[]")
-    assert eb.executar("novos", cfg, FakeCaixa(email_cemig("<1@x>")), FakeTelegram(True), state) == 1
-    assert json.loads(state.read_text()) == []
+    assert eb.executar("novos", cfg, caixa, FakeTelegram(True), state, DIA_17) == 1
+    assert json.loads(state.read_text("utf-8"))["vistos"] == []
+    tg = FakeTelegram()  # no dia seguinte, recupera sozinho
+    assert eb.executar("novos", cfg, caixa, tg, state, brt(2026, 3, 18)) == 0
+    assert len(tg.docs) == 1
 
 
-def test_novos_sem_state_nao_envia_historico(tmp_path, cfg):
+def test_senha_errada_avisa_uma_vez_e_se_recupera(tmp_path, cfg):
+    state, tg, caixa = tmp_path / "state.json", FakeTelegram(), FakeCaixa(email_cemig("<1@x>"))
+    state.write_text("[]")
+    cfg.cemig_pass = "errada"
+    for dia in (17, 18):
+        assert eb.executar("novos", cfg, caixa, tg, state, brt(2026, 3, dia)) == 0
+    assert sum("Falha em anexos" in t for _, t in tg.msgs) == 1 and tg.docs == []
+    cfg.cemig_pass = SENHA
+    eb.executar("novos", cfg, caixa, tg, state, brt(2026, 3, 19))
+    assert len(tg.docs) == 1
+
+
+def test_novos_sem_seed_nao_envia_historico(tmp_path, cfg):
     tg = FakeTelegram()
-    assert eb.executar("novos", cfg, FakeCaixa(email_cemig("<1@x>")), tg, tmp_path / "s.json") == 1
+    assert eb.executar("novos", cfg, FakeCaixa(email_cemig("<1@x>")), tg, tmp_path / "s.json", DIA_17) == 1
     assert tg.docs == []
 
 
-def test_seed_marca_sem_enviar(tmp_path, cfg):
+def test_ultimos_antes_do_seed_nao_libera_o_historico(tmp_path, cfg):
     state, tg = tmp_path / "state.json", FakeTelegram()
-    assert eb.executar("seed", cfg, FakeCaixa(email_cemig("<1@x>")), tg, state) == 0
-    assert json.loads(state.read_text()) == [eb.hash_id("<1@x>")] and tg.docs == []
+    caixa = FakeCaixa(email_cemig("<1@x>"), email_cemig("<2@x>"))
+    assert eb.executar("ultimos", cfg, caixa, tg, state, DIA_17) == 0
+    assert eb.executar("novos", cfg, caixa, tg, state, DIA_17) == 1
+    assert len(tg.docs) == 1
 
 
 def test_ultimos_reenvia_o_mais_recente_de_cada(tmp_path, cfg):
     state, tg = tmp_path / "state.json", FakeTelegram()
     bess = gerar_email([("b.pdf", gerar_pdf("BESS TECIDOS\n" + formatar(gerar_boleto())))], mid="<b@x>")
-    caixa = FakeCaixa(email_cemig("<1@x>", assunto="velha"), bess, email_cemig("<2@x>", assunto="nova"))
-    eb.executar("seed", cfg, caixa, tg, state)
-    assert eb.executar("ultimos", cfg, caixa, tg, state) == 0
+    velha, nova = email_cemig("<1@x>"), email_cemig("<2@x>")
+    caixa = FakeCaixa(velha, bess, nova)
+    eb.executar("seed", cfg, caixa, tg, state, DIA_17)
+    assert tg.chamadas == []
+    assert eb.executar("ultimos", cfg, caixa, tg, state, DIA_17) == 0
     assert len(tg.docs) == 2
-    assert "nova" in tg.docs[0][3] and not any("velha" in d[3] for d in tg.docs)
-
-
-def test_ultimos_sem_state_nao_cria_parcial(tmp_path, cfg):
-    state = tmp_path / "state.json"
-    eb.executar("ultimos", cfg, FakeCaixa(email_cemig("<1@x>")), FakeTelegram(), state)
-    assert not state.exists()
+    registrados = {b["hash_msg"] for b in eb.Estado.carregar(state).boletos.values()}
+    assert registrados == {eb.hash_id("<b@x>"), eb.hash_id("<2@x>")}
 
 
 def test_imap_somente_leitura_e_sem_unseen(monkeypatch, cfg):
@@ -614,14 +660,14 @@ def test_legenda_mostra_referencia_e_vencimento(cfg, nome, dominio):
     for extra, ref, venc in (("Referência: 12/2026\nVencimento: 17/01/2027", "12/2026", "17/01/2027"),
                              ("sem datas", "não identificado", "não identificado")):
         tg = FakeTelegram()
-        eb.enviar(eb.preparar(email_de(dominio, gerar_pdf(f"{nome}\n{extra}")), cfg), cfg, tg)
+        enviar(eb.preparar(email_de(dominio, gerar_pdf(f"{nome}\n{extra}")), cfg), cfg, tg)
         assert f"<b>Referência:</b> {ref}\n<b>Vencimento:</b> {venc}\n" in tg.docs[0][3]
 
 
 def test_legenda_da_bess_usa_a_linha_digitavel(cfg):
     pdf = gerar_pdf("BESS TECIDOS\nVencimento 01/01/2030\n" + formatar(gerar_boleto()))
     tg = FakeTelegram()
-    eb.enviar(eb.preparar(email_de("besstecidos.com.br", pdf), cfg), cfg, tg)
+    enviar(eb.preparar(email_de("besstecidos.com.br", pdf), cfg), cfg, tg)
     legenda = tg.docs[0][3]
     assert "<b>Referência:</b> não identificado\n<b>Vencimento:</b> 28/03/2026\n" in legenda
     assert "R$ 150,75" in legenda
@@ -637,61 +683,30 @@ def com_corpo(nome, dominio, corpo_html, texto_pdf=""):
     return eb.email.message_from_bytes(m.as_bytes())
 
 
-def test_corpo_do_email_so_completa_a_copasa(cfg):
-    corpo = ("<style>p{}</style><table><tr><td>Refer&ecirc;ncia</td><td><b>12/2026</b></td></tr>"
-             "<tr><td>Vencimento:</td><td>17/01/2027</td></tr></table>")
-    doc, = eb.preparar(com_corpo("COPASA", "copasa.com.br", corpo), cfg).docs
-    assert (doc.referencia, doc.vencimento) == ("12/2026 (do e-mail)", "17/01/2027 (do e-mail)")
-    doc, = eb.preparar(com_corpo("COPASA", "copasa.com.br", corpo, "Vencimento 20/01/2027"), cfg).docs
-    assert doc.vencimento == "20/01/2027"  # o PDF tem prioridade
-    doc, = eb.preparar(com_corpo("ALGAR", "algar.com.br", corpo), cfg).docs
-    assert (doc.referencia, doc.vencimento) == (None, None)
+CORPO = ("<style>p{}</style><table><tr><td>Refer&ecirc;ncia</td><td><b>12/2026</b></td></tr>"
+         "<tr><td>Vencimento:</td><td>17/01/2027</td></tr>"
+         "<tr><td>Valor a pagar</td><td>R$ 1.234,56</td></tr></table>")
 
 
-# ---------------------------------------------------------------- agendamento
+@pytest.mark.parametrize("nome", ["COPASA", "ALGAR", "CEMIG"])
+def test_corpo_do_email_completa_o_pdf(cfg, nome):
+    doc, = eb.preparar(com_corpo(nome, f"{nome.lower()}.com.br", CORPO), cfg).docs
+    assert (doc.referencia, doc.vencimento, doc.valor) == ("12/2026", "17/01/2027", 123456)
+    assert "dados_email" in doc.alertas
 
 
-def caixa_mista():
-    return FakeCaixa(
-        email_de("copasa.com.br", gerar_pdf("COPASA"), mid="<copasa@x>"),
-        email_de("algar.com.br", gerar_pdf("ALGAR"), mid="<algar@x>"),
-        email_de("cemig.com.br", gerar_pdf("CEMIG", senha="outra"), mid="<cemig-falha@x>"),
-        email_de("besstecidos.com.br", gerar_pdf("BESS TECIDOS\n" + formatar(gerar_boleto())),
-                 mid="<bess@x>"))
+def test_pdf_tem_prioridade_sobre_o_corpo(cfg):
+    doc, = eb.preparar(com_corpo("COPASA", "copasa.com.br", CORPO, "Vencimento 20/01/2027"), cfg).docs
+    assert doc.vencimento == "20/01/2027"
 
 
-def test_agendado_bess_imediato_e_mensais_no_dia_17(tmp_path, cfg):
-    state, caixa = tmp_path / "state.json", caixa_mista()
-    state.write_text("[]")
-
-    tg = FakeTelegram()
-    assert eb.executar("agendado", cfg, caixa, tg, state, date(2027, 1, 16)) == 0
-    assert len(tg.docs) == 1 and "Bess" in tg.docs[0][3]
-    assert json.loads(state.read_text()) == [eb.hash_id("<bess@x>")]  # mensais seguem pendentes
-
-    tg = FakeTelegram()
-    assert eb.executar("agendado", cfg, caixa, tg, state, date(2027, 1, 17)) == 1  # senha errada
-    assert len(tg.docs) == 2 and not any("Bess" in d[3] for d in tg.docs)
-    assert sum("Falha em anexos" in t for _, t in tg.msgs) == 1
-
-    tg = FakeTelegram()
-    assert eb.executar("agendado", cfg, caixa, tg, state, date(2027, 1, 18)) == 0
-    assert tg.docs == [] and tg.msgs == []
+def test_copasa_sem_dados_em_lugar_nenhum(cfg):
+    doc, = eb.preparar(com_corpo("COPASA", "copasa.com.br", "<p>Sua conta chegou</p>"), cfg).docs
+    assert (doc.referencia, doc.vencimento, doc.valor) == (None, None, None)
 
 
-def test_novos_manual_ignora_a_regra_do_dia_17(tmp_path, cfg):
-    state, tg = tmp_path / "state.json", FakeTelegram()
-    state.write_text("[]")
-    eb.executar("novos", cfg, caixa_mista(), tg, state, date(2027, 1, 5))
-    assert len(tg.docs) == 3
-
-
-def test_agendado_sem_state_nao_envia_historico(tmp_path, cfg):
-    tg = FakeTelegram()
-    assert eb.executar("agendado", cfg, caixa_mista(), tg, tmp_path / "s.json", date(2027, 1, 17)) == 1
-    assert tg.docs == []
-
-
-def test_workflow_usa_cron_diario_e_modo_agendado():
-    yml = (eb.STATE.parent / ".github/workflows/enviar-boletos.yml").read_text("utf-8")
-    assert "cron: '0 11 * * *'" in yml and "inputs.modo || 'agendado'" in yml
+@pytest.mark.parametrize("texto, esperado", [
+    ("Total a pagar: R$ 1.234,56", 123456), ("Valor da conta\n98,70", 9870),
+    ("Valor do documento 10,00\nValor total 20,00", None), ("Consumo 120,00", None)])
+def test_extrair_valor(texto, esperado):
+    assert eb.extrair_valor(texto) == esperado
