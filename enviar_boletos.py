@@ -5,7 +5,8 @@ Uso: python enviar_boletos.py [novos|ultimos|seed]
 Variáveis de ambiente obrigatórias:
   GMAIL_USER, GMAIL_APP_PASSWORD, CEMIG_PDF_PASS, TELEGRAM_BOT_TOKEN
 Destinos no Telegram:
-  TELEGRAM_CHAT_WILLIAN  Copasa, documentos não identificados e avisos de falha
+  TELEGRAM_CHAT_WILLIAN  Copasa, avisos de falha e tudo que não foi identificado ou
+                         não teve a origem comprovada (pode ser golpe)
   TELEGRAM_CHAT_MAE      Algar, Cemig e Bess Tecidos
   TELEGRAM_CHAT_ID       usado no lugar de qualquer uma das duas que não existir
 Opcionais:
@@ -484,7 +485,7 @@ class Doc:
     campos: list[tuple[str, str, int]] = field(default_factory=list, repr=False)
     codigos: list[str] = field(default_factory=list, repr=False)
     avisos: list[str] = field(default_factory=list)
-    destino: str = "willian"  # só vai para "mae" o que foi reconhecido como dela
+    destino: str = "willian"  # só vai para "mae" o que é dela E teve a origem comprovada
 
 
 PAGAVEIS = (*(c.tipo for c in CONCESSIONARIAS), "boleto")
@@ -572,7 +573,11 @@ def identificar_concessionaria(texto: str, auth: Auth, cfg: Config) -> Concessio
 
 def doc_concessionaria(c: Concessionaria, dados: bytes, nome: str, texto: str,
                        oficial: bool) -> Doc:
-    doc = Doc(c.tipo, c.titulo, nome, dados, destino=c.destino)
+    doc = Doc(c.tipo, c.titulo, nome, dados)
+    if oficial:
+        doc.destino = c.destino
+    else:
+        doc.titulo += " NÃO conferida"
     pix = _pix_conferido(doc, texto, c.recebedores)
     linhas = extrair_arrecadacao(texto, c.segmento)
     valor = next((v for v in [*(p.valor for p in pix), *(l.valor for l in linhas)] if v), None)
@@ -594,8 +599,6 @@ def doc_concessionaria(c: Concessionaria, dados: bytes, nome: str, texto: str,
 
 def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date, oficial: bool) -> Doc:
     doc = Doc("boleto", "🧾 Boleto Bess Tecidos", nome, dados)
-    if BESS_NOME.search(normalizar(texto)):
-        doc.destino = "mae"
     linhas = extrair_boletos(texto, referencia)
     boas = [l for l in linhas if l.conta_bess]
     if len(boas) < len(linhas) or not linhas:
@@ -605,7 +608,6 @@ def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date, oficial: b
     if not boas:
         doc.titulo = "🧾 Boleto NÃO conferido"
         return doc
-    doc.destino = "mae"
     doc.campos.append(("Conta", "Itaú 4459 / 03755-4 ✔", 40))
     for l in boas:
         quando = f"{l.vencimento:%d/%m/%Y}" if l.vencimento else "sem data"
@@ -618,6 +620,9 @@ def doc_boleto(dados: bytes, nome: str, texto: str, referencia: date, oficial: b
         pix = []
     doc.codigos = [p.payload for p in pix]
     doc.codigos += [l.digitos for l in boas]
+    # A conta conferida basta, desde que nada mais no PDF seja suspeito.
+    if oficial or not doc.avisos:
+        doc.destino = "mae"
     return doc
 
 
@@ -642,16 +647,21 @@ def docs_do_pdf(dados: bytes, nome: str, cfg: Config, auth: Auth, referencia: da
         atual = t or atual
         grupos.setdefault(atual, []).append(i)
 
+    oficial = auth.comprova(cfg.dominios_bess)
     docs = []
     for tipo, indices in grupos.items():
         parte = dados if len(grupos) == 1 else recortar(dados, indices)
         nome_parte = nome if len(grupos) == 1 else f"{tipo}-{nome}"
         texto_parte = "\n".join(paginas[i] for i in indices)
         if tipo == "boleto":
-            docs.append(doc_boleto(parte, nome_parte, texto_parte, referencia,
-                                   auth.comprova(cfg.dominios_bess)))
+            docs.append(doc_boleto(parte, nome_parte, texto_parte, referencia, oficial))
         elif BESS_NOME.search(normalizar(texto_parte)):
-            docs.append(Doc("danfe", "📦 DANFE Bess Tecidos", nome_parte, parte, destino="mae"))
+            danfe = Doc("danfe", "📦 DANFE Bess Tecidos", nome_parte, parte)
+            if oficial:
+                danfe.destino = "mae"
+            else:
+                danfe.avisos.append("Origem não comprovada como Bess Tecidos.")
+            docs.append(danfe)
         else:
             docs.append(Doc("outro", "📄 DANFE de outro emitente", nome_parte, parte))
     return docs

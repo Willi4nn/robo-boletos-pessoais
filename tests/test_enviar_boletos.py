@@ -291,7 +291,8 @@ def test_bess_separa_danfe_boleto_e_xml(cfg):
     junto = gerar_pdf("DANFE\nBESS TECIDOS LTDA", "continuacao dos itens",
                       "BESS TECIDOS LTDA\nRecibo do Pagador\n" + formatar(boleto))
     p = eb.preparar(gerar_email([("n.xml", gerar_xml()), ("nota.pdf", junto)],
-                                de="nf@bess.example"), cfg)
+                                de="nf@besstecidos.com.br",
+                                ar="mx.google.com; dkim=pass header.i=@besstecidos.com.br"), cfg)
     assert [d.tipo for d in p.docs] == ["boleto", "danfe", "xml"]
     assert [len(pikepdf.open(io.BytesIO(d.dados)).pages) for d in p.docs[:2]] == [1, 2]
     assert p.docs[0].codigos == [boleto]
@@ -372,7 +373,8 @@ def test_concessionarias_e_destinos(cfg, tipo, dominio, recebedor, segmento, cha
     assert eb.enviar(p, cfg, tg)
     assert {d[0] for d in tg.docs} | {m[0] for m in tg.msgs} == {chat}
     # O mesmo PDF vindo de outro domínio não leva códigos.
-    assert eb.preparar(email_de("golpe.example", pdf), cfg).docs[0].codigos == []
+    falso, = eb.preparar(email_de("golpe.example", pdf), cfg).docs
+    assert (falso.codigos, falso.destino) == ([], "willian") and "NÃO conferida" in falso.titulo
 
 
 @pytest.mark.parametrize("tipo", ["copasa", "algar"])
@@ -391,8 +393,19 @@ def test_conta_que_cita_outra_empresa_segue_o_remetente(cfg):
                                   "BESS COM. DE TECIDOS"])
 def test_nomes_da_bess(cfg, nome):
     assert eb.doc_xml(gerar_xml(nome), "a.xml") is not None
-    doc, = eb.preparar(gerar_email([("d.pdf", gerar_pdf(f"DANFE\n{nome}"))]), cfg).docs
-    assert (doc.tipo, doc.destino) == ("danfe", "mae")
+    for dominio, destino in (("besstecidos.com.br", "mae"), ("golpe.example", "willian")):
+        doc, = eb.preparar(email_de(dominio, gerar_pdf(f"DANFE\n{nome}")), cfg).docs
+        assert (doc.tipo, doc.destino) == ("danfe", destino)
+
+
+def test_boleto_bess_sem_remetente_comprovado(cfg):
+    bom = f"BESS TECIDOS\n{formatar(gerar_boleto())}"
+    for extra, destino in (("", "mae"), ("\n" + gerar_pix("BESS TECIDOS"), "willian"),
+                           ("\n" + formatar(gerar_boleto(conta="999997")), "willian")):
+        doc, = eb.preparar(email_de("golpe.example", gerar_pdf(bom + extra)), cfg).docs
+        assert (doc.codigos, doc.destino) == ([gerar_boleto()], destino)
+    outra = gerar_pdf("BESS TECIDOS\n" + formatar(gerar_boleto(conta="999997")))
+    assert eb.preparar(email_de("besstecidos.com.br", outra), cfg).docs[0].destino == "willian"
 
 
 def test_pix_da_bess_com_dominio_padrao(cfg):
