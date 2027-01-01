@@ -195,6 +195,13 @@ CAMPOS_BOLETO = {
     "anomalia_pct": None,
     "lembrete_vespera_enviado": False, "lembrete_dia_enviado": False,
 }
+
+
+def rotulo_valido(rotulo: str | None) -> str | None:
+    """Só número de NF: o valor vem de um XML ou PDF recebido por e-mail."""
+    return rotulo if re.fullmatch(r"[0-9]{1,9}", rotulo or "") else None
+
+
 _RE_HASH = re.compile(r"[0-9a-f]{64}")
 
 
@@ -245,8 +252,7 @@ class Estado:
         for i, b in sorted(self.boletos.items()):
             limpo = {k: b.get(k, padrao) for k, padrao in CAMPOS_BOLETO.items()}
             limpo["avisos"] = [a for a in limpo["avisos"] if a in AVISOS]
-            if not re.fullmatch(r"[0-9]{1,9}", limpo["rotulo_curto"] or ""):
-                limpo["rotulo_curto"] = None
+            limpo["rotulo_curto"] = rotulo_valido(limpo["rotulo_curto"])
             boletos[i] = limpo
         dados = {
             "versao": 2, "inicializado": self.inicializado,
@@ -1371,7 +1377,7 @@ def registrar(p: Preparado, h: str, estado: Estado, cfg: Config) -> list[tuple[d
         b = estado.boletos.setdefault(id12, dict(CAMPOS_BOLETO))
         dia, mes, ano = (doc.vencimento or "//").split("/")
         b.update(
-            id12=id12, hash_msg=h, fornecedor=f, rotulo_curto=doc.rotulo,
+            id12=id12, hash_msg=h, fornecedor=f, rotulo_curto=rotulo_valido(doc.rotulo),
             referencia=f"{doc.referencia[3:]}-{doc.referencia[:2]}" if doc.referencia else None,
             vencimento=f"{ano}-{mes}-{dia}" if doc.vencimento else None,
             valor_centavos=doc.valor, recebido_em=p.data.isoformat(),
@@ -1527,7 +1533,7 @@ def montar_resumo(estado: Estado, mes: str, visao: str, foco: bool, hoje: date) 
             status = "⚠️ Vencido"
         else:
             status = "⏳ Pendente"
-        nf = f" NF {b['rotulo_curto']}" if b["rotulo_curto"] else ""
+        nf = f" NF {html.escape(b['rotulo_curto'])}" if b["rotulo_curto"] else ""
         suspeita = "\n🚨 origem não comprovada" if origem_suspeita(b["avisos"]) else ""
         partes.append(f"{emoji} <b>{nome}{nf}</b> — {status}\n"
                       f"Ref.: {mes_br(b['referencia'])} · Venc.: {data_br(b['vencimento'])}\n"

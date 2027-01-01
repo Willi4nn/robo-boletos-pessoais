@@ -345,6 +345,16 @@ def test_resumo_separa_willian_e_mae(estado):
         assert "Bess Tecidos NF 4321</b> — ⚠️ Vencido" in texto and "✅ Pago" in texto
 
 
+def test_numero_de_nf_malicioso_nao_injeta_html(state, cfg):
+    xml = gerar_xml().replace(b"4321", b"&lt;a href='https://golpe.example'&gt;1&lt;/a&gt;")
+    nota = gerar_email([("n.xml", xml), ("b.pdf", gerar_pdf("BESS TECIDOS\n" + formatar(gerar_boleto(fator="1697"))))],
+                       de="x@besstecidos.com.br", ar="mx.google.com; dkim=pass header.i=@besstecidos.com.br")
+    tg = FakeTelegram()
+    eb.executar("novos", cfg, FakeCaixa(nota), tg, state, brt(2027, 1, 17))
+    assert sum("Contas" in t for _, t in tg.msgs) == 2
+    assert not any("<a" in t for t in [t for _, t in tg.msgs] + [d[3] for d in tg.docs])
+
+
 def test_resumo_leva_atrasada_do_mes_anterior(estado):
     boleto(estado, 1, venc="2026-12-20", recebido_em="2026-12-01")
     texto = eb.montar_resumo(estado, "2027-01", "mae", False, date(2027, 1, 17))
