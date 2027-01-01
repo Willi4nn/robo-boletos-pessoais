@@ -401,6 +401,19 @@ def test_novos_deduplica_e_state_so_tem_hashes(tmp_path, cfg):
     assert salvo == sorted([eb.hash_id("<1@x>"), eb.hash_id("<2@x>")])
 
 
+def test_email_que_trava_e_avisado_e_nao_bloqueia_a_fila(tmp_path, cfg, monkeypatch):
+    state, tg = tmp_path / "state.json", FakeTelegram()
+    state.write_text("[]")
+    original = eb.preparar_isolado
+    monkeypatch.setattr(eb, "preparar_isolado", lambda m, c: original(
+        m, c, 0 if m["Message-ID"] == "<trava@x>" else 60))
+    caixa = FakeCaixa(email_cemig("<trava@x>"), email_cemig("<bom@x>"))
+    assert eb.executar("novos", cfg, caixa, tg, state) == 1
+    assert len(tg.docs) == 1 and any("travou" in t for _, t in tg.msgs)
+    assert eb.executar("novos", cfg, caixa, tg, state) == 0
+    assert len(tg.docs) == 1
+
+
 def test_falha_no_telegram_nao_marca_como_visto(tmp_path, cfg):
     state = tmp_path / "state.json"
     state.write_text("[]")

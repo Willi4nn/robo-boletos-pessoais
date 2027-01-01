@@ -24,6 +24,7 @@ import imaplib
 import io
 import itertools
 import json
+import multiprocessing
 import os
 import re
 import sys
@@ -49,6 +50,7 @@ BESS_BANCO, BESS_AGENCIA, BESS_CONTA = "341", "4459", "037554"  # Itaú 4459 / 0
 CEMIG_DOMINIO = "cemig.com.br"
 
 MAX_PAGINAS = 50
+MAX_SEGUNDOS_EMAIL = 60
 MAX_TENTATIVAS_PIX = 20_000  # por documento; um PDF malicioso não pode travar a fila
 
 LIMITE_LEGENDA = 1024
@@ -679,6 +681,34 @@ def preparar(msg, cfg: Config, hoje: date | None = None) -> Preparado:
     return Preparado(decodificar(msg["Subject"]), auth, docs, falhas)
 
 
+def _preparar_no_filho(canal, msg, cfg: Config) -> None:
+    try:
+        resultado = preparar(msg, cfg)
+    except Exception as e:  # só o tipo: um traceback exporia dados no log
+        resultado = type(e).__name__
+    canal.send(resultado)
+
+
+def preparar_isolado(msg, cfg: Config, limite: float = MAX_SEGUNDOS_EMAIL) -> Preparado | None:
+    """preparar() em outro processo. None se ele travar ou morrer (ex.: sem memória)."""
+    ctx = multiprocessing.get_context("spawn")
+    leitura, escrita = ctx.Pipe(duplex=False)
+    filho = ctx.Process(target=_preparar_no_filho, args=(escrita, msg, cfg), daemon=True)
+    filho.start()
+    escrita.close()  # assim a morte do filho encerra o canal
+    try:
+        resultado = leitura.recv() if leitura.poll(limite) else None
+    except EOFError:
+        resultado = None
+    finally:
+        filho.kill()
+        filho.join()
+        leitura.close()
+    if isinstance(resultado, str):
+        raise RuntimeError(resultado)
+    return resultado
+
+
 # -------------------------------------------------------------------- Telegram
 
 
@@ -815,13 +845,25 @@ def executar(modo: str, cfg: Config, caixa, tg, caminho: Path = STATE) -> int:
             continue
         processados.add(h)
         try:
-            p = preparar(caixa.baixar(uid), cfg)
+            msg = caixa.baixar(uid)
+            p = preparar_isolado(msg, cfg)
+            travou = p is None
+            if travou:
+                if modo == "ultimos":
+                    print(f"{h[:8]}: leitura travou, ignorado.", file=sys.stderr)
+                    erros += 1
+                    continue
+                p = Preparado(decodificar(msg["Subject"]),
+                              avaliar_autenticacao(msg, cfg.encaminhadores), [],
+                              ["A leitura dos anexos travou. Este e-mail não será tentado "
+                               "de novo; abra-o no Gmail."])
             if modo == "ultimos":
                 tipos = faltam & {d.tipo for d in p.docs}
                 if not tipos:
                     continue
                 faltam -= tipos
-            marcar = enviar(p, cfg, tg)
+            # Avisado no Telegram, o e-mail que trava sai da fila para não bloquear os demais.
+            marcar = enviar(p, cfg, tg) or travou
         except ErroEnvio as e:
             print(f"{h[:8]}: {e}", file=sys.stderr)
             erros += 1
