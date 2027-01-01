@@ -355,6 +355,18 @@ def test_numero_de_nf_malicioso_nao_injeta_html(state, cfg):
     assert not any("<a" in t for t in [t for _, t in tg.msgs] + [d[3] for d in tg.docs])
 
 
+def test_conta_suspeita_nao_esconde_a_que_falta(estado):
+    for n, f in enumerate(("copasa", "algar"), 1):
+        boleto(estado, n, f, status="pago")
+    falsa = boleto(estado, 3, "cemig", avisos=["origem"], chat_destino="willian")
+    for visao in ("willian", "mae"):
+        for foco in (False, True):
+            texto = eb.montar_resumo(estado, "2027-01", visao, foco, date(2027, 1, 20))
+            assert "❓ Cemig — só chegou conta de origem não comprovada" in texto and "🎉" not in texto
+    falsa["status"] = "pago"  # confirmada por quem paga
+    assert "🎉" in eb.montar_resumo(estado, "2027-01", "willian", True, date(2027, 1, 20))
+
+
 def test_resumo_leva_atrasada_do_mes_anterior(estado):
     boleto(estado, 1, venc="2026-12-20", recebido_em="2026-12-01")
     texto = eb.montar_resumo(estado, "2027-01", "mae", False, date(2027, 1, 17))

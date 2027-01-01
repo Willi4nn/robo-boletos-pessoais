@@ -1516,8 +1516,12 @@ def montar_resumo(estado: Estado, mes: str, visao: str, foco: bool, hoje: date) 
     contas = sorted((b for b in unicos(do_mes) if b["fornecedor"] in fornecedores
                      and (visao == "willian" or b["chat_destino"] == "mae")),
                     key=lambda b: (b["vencimento"] or "9999", b["fornecedor"]))
-    chegaram = {b["fornecedor"] for b in do_mes
-                if mes in ((b["vencimento"] or "")[:7], (b["recebido_em"] or "")[:7])}
+    # Uma conta suspeita não prova que a verdadeira chegou, salvo se alguém a marcou como paga.
+    recebidas = [b for b in do_mes
+                 if mes in ((b["vencimento"] or "")[:7], (b["recebido_em"] or "")[:7])]
+    chegaram = {b["fornecedor"] for b in recebidas
+                if b["status"] == "pago" or not origem_suspeita(b["avisos"])}
+    suspeitas = {b["fornecedor"] for b in recebidas} - chegaram
     faltantes = [f for f in fornecedores if f in MENSAIS and f not in chegaram]
     abertas = [b for b in contas if b["status"] != "pago"]
     if foco and not abertas and not faltantes:
@@ -1540,7 +1544,9 @@ def montar_resumo(estado: Estado, mes: str, visao: str, foco: bool, hoje: date) 
                       f"Valor: {reais(b['valor_centavos'])}{suspeita}")
     if len(listadas) > 25:
         partes.append(f"… e mais {len(listadas) - 25}")
-    partes += [f"❓ {FORNECEDORES[f][1]} — não chegou este mês (conferir spam/portal)"
+    partes += [f"❓ {FORNECEDORES[f][1]} — " + (
+                   "só chegou conta de origem não comprovada" if f in suspeitas
+                   else "não chegou este mês") + " (conferir spam/portal)"
                for f in faltantes]
 
     def soma(boletos) -> str:
